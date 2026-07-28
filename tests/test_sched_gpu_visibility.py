@@ -466,12 +466,12 @@ def test_the_tui_says_when_a_cards_split_is_inferred(tui):
 
 def test_the_tui_names_the_job_behind_blind_memory(tui):
     state = _tui_state(
-        [_proc(12, 0, "/python3.11", job_id=32, job_name="eval-grid")],
+        [_proc(12, 0, "/python3.11", job_id=32, job_name="sweep")],
         attribution="blind",
         external=8000,
     )
     output = _render(tui, state)
-    assert "job 32 eval-grid" in output
+    assert "job 32 sweep" in output
 
 
 def test_a_long_process_list_cannot_push_the_jobs_off_the_screen(tui):
