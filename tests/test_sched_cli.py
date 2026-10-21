@@ -824,8 +824,8 @@ def test_an_unknown_node_filter_matches_nothing(parser, queue_db, capsys):
     finally:
         conn.close()
 
-    # "box" is ambiguous and "typo" unknown: neither may widen to every node.
-    for query, expected in (("lab1", ["lab1"]), ("typo", []), ("box", [])):
+    # "lab" is ambiguous and "typo" unknown: neither may widen to every node.
+    for query, expected in (("lab1", ["lab1"]), ("typo", []), ("lab", [])):
         assert _run(parser, ["job", "ls", "--node", query, "--json", "--no-tick"], queue_db) == 0
         assert [job["node"] for job in json.loads(capsys.readouterr().out)["jobs"]] == expected
         assert _run(parser, ["queue", "lanes", "--node", query, "--json", "--no-tick"], queue_db) == 0

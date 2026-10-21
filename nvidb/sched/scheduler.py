@@ -202,8 +202,8 @@ def gpu_pools(cfg: Optional[dict]) -> Dict[str, Dict[str, Optional[List[int]]]]:
               members:
                 - node: lab1
                   gpus: [0]
-                - node: lab2      # no `gpus`: every queue GPU on it
-            big: [lab3]           # a bare list of members also works
+                - node: lab2            # no `gpus`: every queue GPU on it
+            big: [lab3]                 # a bare list of members also works
 
     Indices are the node's own, and a member never widens the node's
     `gpu_ids:` allowlist. Pools may overlap; a card in two of them is still
