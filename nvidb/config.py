@@ -118,7 +118,7 @@ def load_queue_config(config_path=None) -> dict:
     merged.pop("nodes", None)
     merged["servers"] = servers
 
-    settings = dict((main.get("queue") or {}))
+    settings = dict(main.get("queue") or {})
     overrides = queue_cfg.get("queue") or {}
     if isinstance(overrides, dict):
         notify = settings.get("notify")
@@ -175,6 +175,14 @@ def _dq(value) -> str:
     return json.dumps(str(value), ensure_ascii=False)
 
 
+def port_or_default(value) -> int:
+    """An SSH port as an int, falling back to 22 when it is missing or malformed."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 22
+
+
 def normalize_gpu_indices(value, *, label="gpu_ids"):
     """Validate and normalize an optional GPU-index allowlist."""
     if value is None:
@@ -227,12 +235,7 @@ def format_servers_yaml(servers) -> str:
         hostname = server.get("hostname") or server.get("host") or ""
         lines.append(f"  - hostname: {_dq(hostname)}")
 
-        port = server.get("port", 22)
-        try:
-            port_int = int(port)
-        except (TypeError, ValueError):
-            port_int = 22
-        lines.append(f"    port: {port_int}")
+        lines.append(f"    port: {port_or_default(server.get('port', 22))}")
 
         username = server.get("username")
         if username is not None:
@@ -338,7 +341,7 @@ def load_view_settings(config_path=None, cfg=None) -> dict:
     """Return persisted TUI view settings merged over the defaults."""
     if cfg is None:
         cfg = load_config(config_path)
-    return normalize_view_settings((cfg or {}).get("view"))
+    return normalize_view_settings(cfg.get("view"))
 
 
 def _render_view_block(settings) -> str:

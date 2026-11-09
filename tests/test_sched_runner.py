@@ -451,8 +451,8 @@ def test_the_spool_command_really_lands_where_it_says(tmp_path):
 
 
 def test_a_lane_slug_is_a_safe_directory_name_and_unique():
-    a = runner_agent.lane_slug("user@10.0.0.1:22:0")
-    b = runner_agent.lane_slug("user@10.0.0.1:22:1")
+    a = runner_agent.lane_slug("user@192.0.2.1:22:0")
+    b = runner_agent.lane_slug("user@192.0.2.1:22:1")
     assert a != b
     for slug in (a, b):
         assert "/" not in slug and ":" not in slug and "@" not in slug
