@@ -24,7 +24,7 @@ def test_view_settings_round_trip_keeps_servers_and_basic(monkeypatch, tmp_path)
             "basic": {"compact": True, "remote": True},
             "servers": [
                 {
-                    "hostname": "100.64.0.42",
+                    "hostname": "198.51.100.42",
                     "port": 2222,
                     "username": "alice",
                     "nickname": "training-node",
@@ -74,7 +74,7 @@ def test_saving_view_settings_preserves_comments_and_layout(monkeypatch, tmp_pat
         "\n"
         "# my GPU boxes\n"
         "servers:\n"
-        '  - hostname: "100.64.0.42"\n'
+        '  - hostname: "198.51.100.42"\n'
         "    port: 2222              # WSL sshd, port 22 is the Windows host\n"
         '    username: "alice"\n'
     )

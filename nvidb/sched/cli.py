@@ -124,10 +124,8 @@ def _table(
     for header in drop_columns:
         if header_width() <= available_width():
             break
-        try:
+        if header in headers:
             selected.remove(headers.index(header))
-        except ValueError:
-            continue
 
     widths = []
     minimums = []
@@ -161,12 +159,7 @@ def _table(
         ]
         return indent + "  ".join(cells).rstrip()
 
-    lines = [
-        format_row(headers)
-    ]
-    for row in rows:
-        lines.append(format_row(row))
-    return "\n".join(lines)
+    return "\n".join(format_row(row) for row in [headers, *rows])
 
 
 def _short(text: Optional[str], limit: int = 60) -> str:
@@ -225,14 +218,12 @@ def _refresh(scheduler: Scheduler, args) -> Dict[str, Any]:
 
 
 def _resolve_ids(raw_ids: Sequence[str]) -> List[int]:
-    ids: List[int] = []
-    for value in raw_ids:
-        for part in value.split(","):
-            part = part.strip()
-            if not part:
-                continue
-            ids.append(int(part))
-    return ids
+    return [
+        int(part)
+        for value in raw_ids
+        for part in map(str.strip, value.split(","))
+        if part
+    ]
 
 
 # --- rendering -------------------------------------------------------------
@@ -370,7 +361,7 @@ def _job_row(job: Dict[str, Any], *, extra: Sequence[str] = ()) -> List[str]:
     row = [
         str(job["id"]),
         display_state(job),
-        _short(job["name"] or "-", 20),
+        _short(job["name"], 20),
         *(cells[key] for key in ("NODE", "GPU", "VRAM", "USED", "TIME", "RC")),
         _short(job["command"], 44),
     ]
@@ -424,20 +415,20 @@ def _render_status(snapshot: Dict[str, Any], *, procs: bool = False) -> str:
     if snapshot["open_alerts"]:
         # The first thing to say about a queue with failures in it is that it
         # has failures in it.
-        parts.append("")
-        parts.append(f"ALERTS  {snapshot['open_alerts']} open (nvidb queue alerts)")
-        parts.append(_render_alerts(snapshot["alerts"]))
+        parts += [
+            "",
+            f"ALERTS  {snapshot['open_alerts']} open (nvidb queue alerts)",
+            _render_alerts(snapshot["alerts"]),
+        ]
     parts += [
         "",
         _render_nodes(snapshot, procs=procs),
         "",
         f"JOBS  {summary}",
+        _job_table(snapshot["jobs"]),
     ]
-    parts.append(_job_table(snapshot["jobs"]))
     if snapshot["recent"]:
-        parts.append("")
-        parts.append("RECENTLY FINISHED")
-        parts.append(_job_table(snapshot["recent"]))
+        parts += ["", "RECENTLY FINISHED", _job_table(snapshot["recent"])]
     return "\n".join(parts)
 
 
@@ -853,7 +844,7 @@ def _render_lanes(lanes: Sequence[Dict[str, Any]]) -> str:
                 if running
                 else "-",
                 _short(f"{head['id']} {head['name'] or ''}", 22) if head else "-",
-                _short(lane["blocked"], 40) if lane["blocked"] else "-",
+                _short(lane["blocked"], 40),
             ]
         )
     return _table(
@@ -891,7 +882,7 @@ def _render_lane_detail(lane: Dict[str, Any]) -> str:
             str(position),
             str(job["id"]),
             "held" if job["held"] else "pending",
-            _short(job["name"] or "-", 24),
+            _short(job["name"], 24),
             format_mb(job["vram_mb"]) if job["vram_mb"] else "-",
             _short(job["held_reason"] or job["command"], 50),
         ]
@@ -928,7 +919,7 @@ def _render_pools(pools: Sequence[Dict[str, Any]]) -> str:
                     member["node"],
                     member["state"],
                     str(gpu["index"]),
-                    _short(gpu["name"] or "-", 26),
+                    _short(gpu["name"], 26),
                     format_mb(gpu["free_mb"]),
                     str(gpu["queue_jobs"]),
                 ])
@@ -1721,7 +1712,9 @@ SHARED_DEFAULTS = {
 }
 
 
-def _add_common(parser: argparse.ArgumentParser, *, json_flag: bool = True) -> None:
+def _add_command(sub, name: str, func, *, json_flag: bool = True, **kwargs) -> argparse.ArgumentParser:
+    """Add a subcommand that takes the shared flags and runs `func`."""
+    parser = sub.add_parser(name, **kwargs)
     if json_flag:
         parser.add_argument(
             "--json", action="store_true", default=argparse.SUPPRESS,
@@ -1734,12 +1727,6 @@ def _add_common(parser: argparse.ArgumentParser, *, json_flag: bool = True) -> N
         default=argparse.SUPPRESS,
         help="Use this machine's own queue even when a remote queue host is configured",
     )
-
-
-def _add_command(sub, name: str, func, *, json_flag: bool = True, **kwargs) -> argparse.ArgumentParser:
-    """Add a subcommand that takes the shared flags and runs `func`."""
-    parser = sub.add_parser(name, **kwargs)
-    _add_common(parser, json_flag=json_flag)
     parser.set_defaults(func=func)
     return parser
 

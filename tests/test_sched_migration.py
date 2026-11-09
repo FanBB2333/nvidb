@@ -145,7 +145,7 @@ def test_a_node_row_written_before_ignoring_existed_still_loads(legacy_db):
     conn = dbm.open_db(legacy_db)
     try:
         conn.execute(
-            "INSERT INTO nodes(name, hostname) VALUES('box', '10.0.0.1')"
+            "INSERT INTO nodes(name, hostname) VALUES('box', '192.0.2.1')"
         )
         conn.commit()
         node = dbm.get_node(conn, "box")
