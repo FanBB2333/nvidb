@@ -11,6 +11,7 @@ import os
 import socket
 import sqlite3
 import tempfile
+from contextlib import closing, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from stat import S_ISREG
@@ -169,45 +170,33 @@ def create(
     os.close(descriptor)
     temporary = Path(temporary_name)
 
-    target_conn = None
     try:
-        target_conn = sqlite3.connect(str(temporary))
-        conn.backup(target_conn)
-        # Leases describe processes using the source database, not persistent
-        # queue state. None of them may survive into a restored snapshot.
-        target_conn.execute(
-            "UPDATE locks SET owner=NULL, acquired_at=NULL, expires_at=NULL"
-        )
-        # Record the snapshot's own creation time inside the copy as well as in
-        # the live source. A restored database then reports the backup it came
-        # from and does not immediately create a duplicate periodic snapshot.
-        target_conn.execute(
-            "INSERT INTO meta(key, value) VALUES(?, ?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            (LAST_BACKUP_META, created_at),
-        )
-        target_conn.commit()
-        check = target_conn.execute("PRAGMA quick_check").fetchone()
-        if not check or check[0] != "ok":
-            raise sqlite3.DatabaseError(
-                f"backup verification failed: {check[0] if check else 'no result'}"
+        with closing(sqlite3.connect(str(temporary))) as target_conn:
+            conn.backup(target_conn)
+            # Leases describe processes using the source database, not persistent
+            # queue state. None of them may survive into a restored snapshot.
+            target_conn.execute(
+                "UPDATE locks SET owner=NULL, acquired_at=NULL, expires_at=NULL"
             )
-        target_conn.close()
-        target_conn = None
+            # Record the snapshot's own creation time inside the copy as well as in
+            # the live source. A restored database then reports the backup it came
+            # from and does not immediately create a duplicate periodic snapshot.
+            target_conn.execute(
+                "INSERT INTO meta(key, value) VALUES(?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (LAST_BACKUP_META, created_at),
+            )
+            target_conn.commit()
+            check = target_conn.execute("PRAGMA quick_check").fetchone()
+            if not check or check[0] != "ok":
+                raise sqlite3.DatabaseError(
+                    f"backup verification failed: {check[0] if check else 'no result'}"
+                )
         temporary.chmod(0o600)
-        target = _publish(
-            temporary,
-            target,
-            generated=generated,
-            created=created,
-        )
+        target = _publish(temporary, target, generated=generated, created=created)
     finally:
-        if target_conn is not None:
-            target_conn.close()
-        try:
+        with suppress(OSError):
             temporary.unlink()
-        except OSError:
-            pass
 
     dbm.set_meta(conn, LAST_BACKUP_META, created_at)
     removed = _prune(backup_dir, keep)
