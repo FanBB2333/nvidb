@@ -1053,17 +1053,10 @@ class RemoteClient(BaseClient):
     def _reconnect_locked(self) -> bool:
         self._close_link_locked()
         self._reconnect_attempts += 1
-        try:
-            reconnected = self.connect(allow_prompt=False, announce=False)
-        except Exception as error:
-            logging.debug(msg=f"Reconnect to {self.description} failed: {error}")
-            self._set_connect_error(f"{type(error).__name__}: {error}", error_type="connect")
-            reconnected = False
-
-        if reconnected:
+        # connect() turns every failure into last_connect_error instead of
+        # raising, and clears the backoff itself once it succeeds.
+        if self.connect(allow_prompt=False, announce=False):
             logging.info(msg=f"Reconnected to {self.host}:{self.port} as {self.username}")
-            self._reconnect_attempts = 0
-            self._reconnect_after = 0.0
             return True
 
         index = min(self._reconnect_attempts - 1, len(self.RECONNECT_BACKOFF_SECONDS) - 1)
@@ -1320,11 +1313,10 @@ class RemoteClient(BaseClient):
                 command=command,
                 timeout=self.COMMAND_TIMEOUT_SECONDS,
             )
-            result = stdout.read().decode()
+            return stdout.read().decode()
         except Exception as error:
             self._mark_link_lost(error)
             raise
-        return result
 
 
 
