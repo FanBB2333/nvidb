@@ -1,3 +1,4 @@
+import socket
 from pathlib import Path
 
 import pytest
@@ -105,6 +106,19 @@ def test_a_dead_proxy_command_reads_as_eof_not_a_busy_loop(monkeypatch):
         sock.settimeout(10)  # a regression would raise timeout, not hang CI
         assert sock.recv(1) == b""
     finally:
+        sock.close()
+
+
+def test_a_repeated_close_still_reports_a_socket_error(monkeypatch):
+    sock = _open_proxy_socket_running(monkeypatch, ["/bin/cat"])
+    sock.close()
+
+    def failing_close(self):
+        raise OSError("close failed")
+
+    monkeypatch.setattr(socket.socket, "close", failing_close)
+    # The process is already reaped; that must not hide the close error.
+    with pytest.raises(OSError, match="close failed"):
         sock.close()
 
 

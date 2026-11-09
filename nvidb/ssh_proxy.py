@@ -132,10 +132,9 @@ class _ProxyJumpSocket(socket.socket):
         try:
             super().close()
         finally:
+            # No `return` in here: it would swallow an error from close().
             process, self._process = self._process, None
-            if process is None:
-                return
-            if process.poll() is None:
+            if process is not None and process.poll() is None:
                 try:
                     process.terminate()
                 except OSError:
