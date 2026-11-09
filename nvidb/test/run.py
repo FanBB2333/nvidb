@@ -70,35 +70,20 @@ def _prompt_import_selection(candidates):
     cursor_pos = 0
     
     def draw_menu():
-        # Clear screen area and draw menu
-        lines = []
-        lines.append("Select servers to import (use arrow keys to navigate, space to toggle):")
-        lines.append("")
-        
+        lines = ["Select servers to import (use arrow keys to navigate, space to toggle):", ""]
         for idx, candidate in enumerate(candidates):
             mark = "[x]" if selected[idx] else "[ ]"
-            label = _format_import_candidate(candidate)
-            line = f"  {mark} {idx + 1}. {label}"
-            
-            if idx == cursor_pos:
-                lines.append(term.reverse(line))
-            else:
-                lines.append(line)
-        
-        lines.append("")
-        lines.append("Space: toggle | a: all | n: none | i: invert | s/Enter: save | q: cancel")
-        
-        # Move cursor up to redraw
-        total_lines = len(lines)
-        print(term.move_up(total_lines) + term.clear_eos, end='')
-        for line in lines:
-            print(line)
-        
-    # Print initial empty lines to reserve space
-    total_lines = len(candidates) + 4
-    for _ in range(total_lines):
-        print()
-    
+            line = f"  {mark} {idx + 1}. {_format_import_candidate(candidate)}"
+            lines.append(term.reverse(line) if idx == cursor_pos else line)
+        lines += ["", "Space: toggle | a: all | n: none | i: invert | s/Enter: save | q: cancel"]
+
+        # Move the cursor back up and redraw the menu in place.
+        print(term.move_up(len(lines)) + term.clear_eos, end='')
+        print("\n".join(lines))
+
+    # Reserve the menu's lines (two header and two footer rows) before the first draw.
+    print("\n" * (len(candidates) + 4), end='')
+
     try:
         with term.cbreak(), term.hidden_cursor():
             draw_menu()
