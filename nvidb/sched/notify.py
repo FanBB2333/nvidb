@@ -99,6 +99,11 @@ class Notifier:
     def enabled(self) -> bool:
         return self.settings["enabled"]
 
+    @property
+    def desktop_available(self) -> bool:
+        """Desktop alerts are on and this machine has a way to show them."""
+        return self._desktop_command is not None
+
     def wants(self, alert: Dict[str, Any]) -> bool:
         minimum = SEVERITY_ORDER.get(str(self.settings["min_severity"]), 0)
         return SEVERITY_ORDER.get(str(alert.get("severity", "error")), 1) >= minimum

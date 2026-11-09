@@ -204,7 +204,7 @@ def render_systemd_unit(*, nvidb_bin: str, interval: int) -> str:
     )
 
 
-def _command_error(result: subprocess.CompletedProcess) -> str:
+def command_error(result: subprocess.CompletedProcess) -> str:
     return (result.stderr or result.stdout or f"exit {result.returncode}").strip()
 
 
@@ -212,7 +212,7 @@ def _daemon_reload() -> None:
     reloaded = _systemctl("daemon-reload")
     if reloaded.returncode != 0:
         raise RuntimeError(
-            f"systemctl --user daemon-reload failed: {_command_error(reloaded)}"
+            f"systemctl --user daemon-reload failed: {command_error(reloaded)}"
         )
 
 
@@ -258,7 +258,7 @@ def install(
         if stopped.returncode != 0:
             raise RuntimeError(
                 f"could not stop the existing {previous_manager} keeper: "
-                f"{_command_error(stopped)}"
+                f"{command_error(stopped)}"
             )
 
     token = secrets.token_hex(16)
@@ -458,6 +458,6 @@ def ensure_local() -> Optional[str]:
         return None
     try:
         result = run("ensure")
-        return _command_error(result) if result.returncode else None
+        return command_error(result) if result.returncode else None
     except (OSError, subprocess.SubprocessError) as error:
         return str(error)

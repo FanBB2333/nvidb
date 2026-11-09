@@ -626,7 +626,7 @@ def cmd_daemon(args) -> int:
             channels = [
                 name
                 for name, on in (
-                    ("desktop", notifier.settings["desktop"] and notifier._desktop_command),
+                    ("desktop", notifier.desktop_available),
                     ("log", notifier.settings["log"]),
                     ("command", bool(notifier.settings["command"])),
                 )
@@ -714,7 +714,7 @@ def cmd_keeper(args) -> int:
             result = keeper_mod.run("restart" if info["replaced"] else "start")
             started = result.returncode == 0
             if not started:
-                start_error = keeper_mod._command_error(result)
+                start_error = keeper_mod.command_error(result)
         if args.json:
             _print_json(
                 {
