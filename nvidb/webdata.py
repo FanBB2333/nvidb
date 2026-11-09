@@ -116,20 +116,23 @@ _MEM_UNIT_TO_MIB = {
 }
 
 
-def _parse_memory_gib(value):
+def _number_and_unit(value, unit_pattern, default_unit):
+    """(number, lower-cased unit) from text like "12.5 MiB"; a bare number
+    gets `default_unit`, and text without a number gives (None, None)."""
     text = str(value)
-    match = re.search(r"(\d+\.?\d*)\s*([a-zA-Z]+)", text)
+    match = re.search(rf"(\d+\.?\d*)\s*({unit_pattern})", text)
     if match:
-        number_str, unit_key = match.group(1), match.group(2).lower()
-    else:
-        number_match = _NUMBER_RE.search(text)
-        if not number_match:
-            return None
-        number_str, unit_key = number_match.group(1), "mib"
+        return float(match.group(1)), match.group(2).lower()
+    match = _NUMBER_RE.search(text)
+    return (float(match.group(1)), default_unit) if match else (None, None)
 
-    mib_multiplier = _MEM_UNIT_TO_MIB.get(unit_key) or _MEM_UNIT_TO_MIB.get(unit_key.replace("bytes", "b"), 1)
-    mib = float(number_str) * mib_multiplier
-    return mib / 1024.0
+
+def _parse_memory_gib(value):
+    number, unit = _number_and_unit(value, "[a-zA-Z]+", "mib")
+    if number is None:
+        return None
+    mib_multiplier = _MEM_UNIT_TO_MIB.get(unit) or _MEM_UNIT_TO_MIB.get(unit.replace("bytes", "b"), 1)
+    return number * mib_multiplier / 1024.0
 
 
 _BW_UNIT_TO_MBPS = {
@@ -144,16 +147,8 @@ _BW_UNIT_TO_MBPS = {
 
 
 def _parse_bandwidth_mbps(value):
-    text = str(value)
-    match = re.search(r"(\d+\.?\d*)\s*([a-zA-Z/]+)", text)
-    if match:
-        number_str, unit_key = match.group(1), match.group(2).lower()
-    else:
-        number_match = _NUMBER_RE.search(text)
-        if not number_match:
-            return None
-        number_str, unit_key = number_match.group(1), "mb/s"
-    return float(number_str) * _BW_UNIT_TO_MBPS.get(unit_key, 1)
+    number, unit = _number_and_unit(value, "[a-zA-Z/]+", "mb/s")
+    return None if number is None else number * _BW_UNIT_TO_MBPS.get(unit, 1)
 
 
 def _parse_power_watts(value):
@@ -162,8 +157,7 @@ def _parse_power_watts(value):
 
 
 def _as_datetime(value):
-    if value is None:
-        return None
+    # None coerces to NaT (None on older pandas); both fail the isna check.
     ts = pd.to_datetime(value, errors="coerce")
     if pd.isna(ts):
         return None
@@ -246,38 +240,25 @@ def _server_summary(table, system_info=None):
     avg_util = (sum(util_values) / len(util_values)) if util_values else 0.0
     idle = sum(1 for u in util_values if u < 5)
     mem_str = f"{_format_gb(used_sum)}/{_format_gb(total_sum)}" if total_sum else "N/A"
-
-    # Build GPU summary part
-    gpu_summary = f"{len(table)} GPUs | {idle} idle | {avg_util:.0f}% avg | {mem_str}"
+    parts = [f"{len(table)} GPUs | {idle} idle | {avg_util:.0f}% avg | {mem_str}"]
 
     sys_stats = info.get("system_stats", {})
     cpu_cores = sys_stats.get("cpu_cores", 0)
-    cpu_percent = sys_stats.get("cpu_percent", 0.0)
-    mem_used_gb = sys_stats.get("mem_used_gb", 0.0)
     mem_total_gb = sys_stats.get("mem_total_gb", 0.0)
-    swap_used_gb = sys_stats.get("swap_used_gb", 0.0)
     swap_total_gb = sys_stats.get("swap_total_gb", 0.0)
-
-    sys_parts = []
 
     # CPU: utilization first, cores in brackets
     if cpu_cores > 0:
-        cpu_percent_int = int(round(cpu_percent))
-        sys_parts.append(f"CPU: {cpu_percent_int:>3}%({cpu_cores}C)")
+        parts.append(f"CPU: {int(round(sys_stats.get('cpu_percent', 0.0))):>3}%({cpu_cores}C)")
 
     # Memory: used/total with swap in brackets
     if mem_total_gb > 0:
-        swap = f"(Swap:{swap_used_gb:.1f}/{swap_total_gb:.0f}G)" if swap_total_gb > 0 else ""
-        sys_parts.append(f"Mem: {mem_used_gb:.0f}/{mem_total_gb:.0f}G{swap}")
-
-    if sys_parts:
-        summary = f"{gpu_summary} | {' | '.join(sys_parts)}"
-    else:
-        summary = gpu_summary
+        swap = f"(Swap:{sys_stats.get('swap_used_gb', 0.0):.1f}/{swap_total_gb:.0f}G)" if swap_total_gb > 0 else ""
+        parts.append(f"Mem: {sys_stats.get('mem_used_gb', 0.0):.0f}/{mem_total_gb:.0f}G{swap}")
 
     if source:
-        summary = f"{summary} | src:{source}"
-    return summary
+        parts.append(f"src:{source}")
+    return " | ".join(parts)
 
 
 def _strip_gpu_name(value):
@@ -304,8 +285,7 @@ def _user_summary_df(user_summary: dict) -> pd.DataFrame:
         rows.append({"user": str(user), "vram_mib": mib_int, "vram": _format_mib(mib_int)})
     if not rows:
         return pd.DataFrame(columns=["user", "vram", "vram_mib"])
-    df = pd.DataFrame(rows).sort_values(by="vram_mib", ascending=False, kind="stable").reset_index(drop=True)
-    return df
+    return pd.DataFrame(rows).sort_values(by="vram_mib", ascending=False, kind="stable").reset_index(drop=True)
 
 
 _USER_MEM_RE = re.compile(r"([^\s()]+)\((\d+)\s*M\)", flags=re.IGNORECASE)
@@ -413,15 +393,11 @@ _LOG_METRICS = {
 
 
 def _downsample_per_gpu(df: pd.DataFrame, *, max_points_per_gpu: int) -> pd.DataFrame:
-    frames = []
-    for _gpu_id, group in df.groupby("gpu_id", sort=False):
-        group_sorted = group.sort_values(by="timestamp", kind="stable")
-        n = len(group_sorted)
-        if n <= max_points_per_gpu:
-            frames.append(group_sorted)
-            continue
-        step = int(math.ceil(n / max_points_per_gpu))
-        frames.append(group_sorted.iloc[::step])
+    # A group at or under the cap gets step 1, i.e. every row.
+    frames = [
+        group.sort_values(by="timestamp", kind="stable").iloc[:: math.ceil(len(group) / max_points_per_gpu)]
+        for _gpu_id, group in df.groupby("gpu_id", sort=False)
+    ]
     if not frames:
         return df.iloc[:0]
     return pd.concat(frames, ignore_index=True)
