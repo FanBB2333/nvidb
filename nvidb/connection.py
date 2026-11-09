@@ -3901,7 +3901,7 @@ class NVClientPool:
             shrink_order=(),
             highlight=False,
         ):
-            active = [dict(field) for field in fields]
+            active = list(fields)
             separator = "  "
 
             def minimum_total():
