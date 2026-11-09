@@ -471,11 +471,18 @@ JOB_COLUMNS = (
 RIGHT_ALIGNED_COLUMNS = frozenset({"ID", "PRI", "VRAM", "USED", "TIME", "RC"})
 
 CONFIRM_SECONDS = 5.0
+# Actions on the selected job; they need the job pane focused.
+_JOB_ACTIONS = frozenset({"detail", "log", "cancel", "requeue", "priority", "move"})
 
 
 def _free_style(free_mb: int) -> Optional[str]:
     """Scarcity colour for a card's free VRAM; plenty stays unstyled."""
     return None if free_mb >= 4096 else "yellow" if free_mb >= 1024 else "red"
+
+
+def _cycle(options, current):
+    """The option after `current`, wrapping around."""
+    return options[(options.index(current) + 1) % len(options)]
 
 
 class _Worker(threading.Thread):
@@ -879,13 +886,7 @@ class QueueTUI:
             for position, node in enumerate(self.nodes):
                 if node.get("name") == self.job_scope_node:
                     self.node_index = position
-                    gpu_ids = {
-                        gpu.get("index") for gpu in (node.get("gpus") or [])
-                    }
-                    if (
-                        self.job_scope_gpu is not None
-                        and self.job_scope_gpu not in gpu_ids
-                    ):
+                    if self.job_scope_gpu not in {gpu.get("index") for gpu in node.get("gpus") or []}:
                         self.job_scope_gpu = None
                     return
             self.job_scope_node = None
@@ -914,10 +915,12 @@ class QueueTUI:
             )
         return node_name == self.job_scope_node and gpu_index == self.job_scope_gpu
 
+    def _set_scope(self, node=None, gpu=None, pool=None) -> None:
+        """Scope the job table to a node/GPU, a queue pool, or (no args) nothing."""
+        self.job_scope_node, self.job_scope_gpu, self.job_scope_pool = node, gpu, pool
+
     def _set_pool_scope(self, pool: str) -> None:
-        self.job_scope_node = None
-        self.job_scope_gpu = None
-        self.job_scope_pool = pool
+        self._set_scope(pool=pool)
         self.sort_key = "queue"
         self.sort_reverse = False
         self.focus = "jobs"
@@ -950,17 +953,13 @@ class QueueTUI:
             and gpu_index == self.job_scope_gpu
         ):
             return
-        self.job_scope_node = node_name
-        self.job_scope_gpu = gpu_index
-        self.job_scope_pool = None
+        self._set_scope(node_name, gpu_index)
         self._reset_job_selection_for_view()
 
     def _clear_job_scope(self) -> bool:
         if self._scope_label() is None:
             return False
-        self.job_scope_node = None
-        self.job_scope_gpu = None
-        self.job_scope_pool = None
+        self._set_scope()
         self._reset_job_selection_for_view()
         return True
 
@@ -979,6 +978,12 @@ class QueueTUI:
         else:
             style = self._palette.get(style, style)
         return getattr(self.term, style)(text)
+
+    def _rule(self, title: str, width: int, style: str = "bright_black") -> str:
+        """A section title continued by a horizontal rule to `width`."""
+        return self._style(
+            fit_display(title + "─" * max(0, width - display_width(title)), width), style
+        )
 
     def _field_lines(
         self,
@@ -1068,15 +1073,7 @@ class QueueTUI:
         self._header_regions = [(0, 0, len(_TITLE) - 1, ("help", None))]
         segments = [(" ", None)]
         count_column = 1
-        for label, style in (
-            ("running", "green"),
-            ("pending", "yellow"),
-            ("completed", "cyan"),
-            ("failed", "red"),
-            ("cancelled", "bright_black"),
-            ("timeout", "red"),
-            ("lost", "red"),
-        ):
+        for label in ("running", "pending", "completed", "failed", "cancelled", "timeout", "lost"):
             if counts.get(label):
                 if len(segments) > 1:
                     segments.append((" · ", "bright_black"))
@@ -1091,7 +1088,7 @@ class QueueTUI:
                         ("filter", filter_name),
                     )
                 )
-                segments.append((count_text, style))
+                segments.append((count_text, STATE_STYLE[label]))
                 count_column += display_width(count_text)
         if len(segments) == 1:
             segments.append(("queue empty", "bright_black"))
@@ -1144,9 +1141,10 @@ class QueueTUI:
             meta, width,
             meta_style="yellow" if keeper.get("installed") and not keeper.get("running") else "bright_black",
         )
+        unscoped = self._scope_label() is None
         controls = [
-            (f"{'● ' if self.filter == value and self._scope_label() is None else ''}{FILTER_TITLES[value]} {count}",
-             "filter", value, "cyan" if self.filter == value and self._scope_label() is None else color)
+            (f"{'● ' if unscoped and self.filter == value else ''}{FILTER_TITLES[value]} {count}",
+             "filter", value, "cyan" if unscoped and self.filter == value else color)
             for count, value, color in (
                 (running + waiting, "active", "bright_black"),
                 (running, "running", "green"),
@@ -1178,9 +1176,8 @@ class QueueTUI:
     def _overview_node_lines(self, width: int) -> List[str]:
         """One compact, clickable summary per server, without GPU drill-down."""
         self._reset_node_regions()
-        title = f"─ SERVERS ({len(self.nodes)}) "
-        lines = [self._style(
-            fit_display(title + "─" * max(0, width - display_width(title)), width),
+        lines = [self._rule(
+            f"─ SERVERS ({len(self.nodes)}) ", width,
             "bold_cyan" if self.focus == "nodes" else "bright_black",
         )]
         running = {}
@@ -1532,7 +1529,7 @@ class QueueTUI:
     def _flow_gpu_segments(self, node, gpu, lane, running, width: int) -> list:
         """One GPU row of the task flow: status, activity, then its lane queue."""
         gpu_index = gpu["index"]
-        queued = list((lane or {}).get("queued") or [])
+        queued = (lane or {}).get("queued") or []
         activity, activity_style = self._flow_gpu_activity(node, gpu, running, width)
         util = gpu.get("util_percent")
         util_text = f"{int(util):>3}%" if util is not None else "  -%"
@@ -1585,9 +1582,9 @@ class QueueTUI:
         """Visual task pools: node → GPU → running job → ordered lane queue."""
         self._reset_node_regions()
         snapshot = self._snapshot
-        active = list(snapshot.get("jobs") or [])
+        active = snapshot.get("jobs") or []
         job_map = self._flow_job_map(snapshot)
-        lanes = list(snapshot.get("lanes") or [])
+        lanes = snapshot.get("lanes") or []
         gpu_count = sum(len(node.get("gpus") or []) for node in self.nodes)
         running_count = len({job["id"] for job in active if job.get("state") == "running"})
         pending_count = len({job["id"] for job in active if job.get("state") == "pending"})
@@ -1790,11 +1787,7 @@ class QueueTUI:
         # The GPU model lives on the node line: nodes are almost always
         # homogeneous, so saying it once frees the grid cells to show nothing
         # but occupancy.
-        models = []
-        for gpu in node.get("gpus") or []:
-            name = gpu.get("name") or "-"
-            if name not in models:
-                models.append(name)
+        models = list(dict.fromkeys(gpu.get("name") or "-" for gpu in node.get("gpus") or []))
         model_text = (
             f" · {len(node.get('gpus') or [])}× {'/'.join(models)}"
             if models
@@ -1868,13 +1861,10 @@ class QueueTUI:
             if line is not None:
                 return [line]
         line = self._node_one_line(head, cells, tail, width, highlight=selected)
-        if line is not None:
-            block = [line]
-            if ext:
-                block.append(self._compose([("    ", None), *ext], width))
-            return block
-        block = [self._node_header_line(head, tail, width, highlight=selected)]
-        block.extend(self._gpu_grid_lines(node, width))
+        block = [line] if line is not None else [
+            self._node_header_line(head, tail, width, highlight=selected),
+            *self._gpu_grid_lines(node, width),
+        ]
         if ext:
             block.append(self._compose([("    ", None), *ext], width))
         return block
@@ -2120,16 +2110,12 @@ class QueueTUI:
             (pad_display(fit_display(gpu["name"] or "-", name_width), name_width + 1), None),
             (temp_text + " ", temp_style),
             (util_text + " ", util_style),
+            # One continuous line - heavy where memory is spoken for, dim where
+            # it is free - instead of a stack of block glyphs.
+            *self._memory_bar(gpu, bar_width),
+            (" ", "bright_black"),
+            (f"free {format_mb(gpu['free_mb']):>6}", free_style),
         ]
-        # One continuous line - heavy where memory is spoken for, dim where
-        # it is free - instead of a stack of block glyphs.
-        segments.extend(self._memory_bar(gpu, bar_width))
-        segments.extend(
-            (
-                (" ", "bright_black"),
-                (f"free {format_mb(gpu['free_mb']):>6}", free_style),
-            )
-        )
         # Whole-card occupancy: what is actually on the GPU matters even when
         # none of it came from this queue.
         if width >= 120:
@@ -2152,48 +2138,33 @@ class QueueTUI:
     def _gpu_process_lines(self, gpu: Dict[str, Any], width: int) -> List[str]:
         """Name every process on the card, managed and unmanaged, so a full
         GPU explains itself."""
-        processes = gpu.get("processes") or []
-        if gpu.get("attribution") == "blind":
-            lines = [
-                self._style(
-                    fit_display(
-                        f"        · ~{format_mb(gpu['external_mem_mb'])} of "
-                        f"{format_mb(gpu['mem_used_mb'])} in use, this driver "
-                        "reports no per-process memory",
-                        width,
-                    ),
-                    "yellow",
-                )
-            ]
-            for process in processes:
-                entry = GpuProcess.from_dict(process)
-                lines.append(
-                    self._compose(
-                        [
-                            (f"        · pid {entry.pid}  ", "bright_black"),
-                            (pad_display(fit_display(entry.name or '-', 26), 26) + "  ", None),
-                            (entry.owner if entry.managed else "unmanaged",
-                             "cyan" if entry.managed else "yellow"),
-                        ],
-                        width,
-                    )
-                )
-            return lines
+        blind = gpu.get("attribution") == "blind"
         lines = []
-        for process in processes:
-            entry = GpuProcess.from_dict(process)
-            owner = entry.owner if entry.managed else "unmanaged"
-            lines.append(
-                self._compose(
-                    [
-                        (f"        · {format_mb(entry.mem_mb):>6}  ", "bright_black"),
-                        (pad_display(fit_display(entry.name or str(entry.pid), 26), 26) + "  ", None),
-                        (pad_display(fit_display(entry.username or '-', 10), 10) + "  ", "bright_black"),
-                        (owner, "cyan" if entry.managed else "yellow"),
-                    ],
+        if blind:
+            lines.append(self._style(
+                fit_display(
+                    f"        · ~{format_mb(gpu['external_mem_mb'])} of "
+                    f"{format_mb(gpu['mem_used_mb'])} in use, this driver "
+                    "reports no per-process memory",
                     width,
-                )
-            )
+                ),
+                "yellow",
+            ))
+        for process in gpu.get("processes") or []:
+            entry = GpuProcess.from_dict(process)
+            if blind:
+                columns = [
+                    (f"        · pid {entry.pid}  ", "bright_black"),
+                    (pad_display(fit_display(entry.name or '-', 26), 26) + "  ", None),
+                ]
+            else:
+                columns = [
+                    (f"        · {format_mb(entry.mem_mb):>6}  ", "bright_black"),
+                    (pad_display(fit_display(entry.name or str(entry.pid), 26), 26) + "  ", None),
+                    (pad_display(fit_display(entry.username or '-', 10), 10) + "  ", "bright_black"),
+                ]
+            owner = entry.owner if entry.managed else "unmanaged"
+            lines.append(self._compose([*columns, (owner, "cyan" if entry.managed else "yellow")], width))
         return lines
 
     @staticmethod
@@ -2402,7 +2373,7 @@ class QueueTUI:
                 width,
             )
         ]
-        columns = list(JOB_COLUMNS)
+        columns = JOB_COLUMNS
         if width < 100:
             columns = [column for column in columns if column[0] not in ("USED", "NODE")]
         used = sum(size + 1 for _, size, _ in columns)
@@ -2502,11 +2473,7 @@ class QueueTUI:
         if self.resource_view == "overview":
             # Detail already has a visible button. Give this row to the list.
             return None
-        title = f"─ ▶ JOB {job['id']} DETAIL HIDDEN · Enter to show "
-        return self._style(
-            fit_display(title + "─" * max(0, width - display_width(title)), width),
-            "bright_black",
-        )
+        return self._rule(f"─ ▶ JOB {job['id']} DETAIL HIDDEN · Enter to show ", width)
 
     def _detail_lines(self, state: Dict[str, Any], width: int, height: int) -> List[str]:
         job = self.selected_job()
@@ -2520,37 +2487,21 @@ class QueueTUI:
             if not text:
                 self.log_offset = 0
                 self._log_max_offset = 0
-                title = f"─ LOG job {job['id']} [tail] "
-                lines = [
-                    self._style(
-                        fit_display(title + "─" * max(0, width - len(title)), width),
-                        "bright_black",
-                    )
+                return [
+                    self._rule(f"─ LOG job {job['id']} [tail] ", width),
+                    self._style("  (no output yet)" if fetched else "  (fetching…)", "bright_black"),
                 ]
-                placeholder = "  (no output yet)" if fetched else "  (fetching…)"
-                lines.append(self._style(placeholder, "bright_black"))
-                return lines
             log_lines = text.rstrip("\n").splitlines()
             self._log_page_height = max(1, height - 1)
             self._log_max_offset = max(0, len(log_lines) - self._log_page_height)
             self.log_offset = max(0, min(self.log_offset, self._log_max_offset))
-            title = f"─ LOG job {job['id']}"
-            if self.log_offset:
-                title += f" [{self.log_offset} line(s) above tail]"
-            else:
-                title += " [tail]"
-            title += " "
-            lines = [
-                self._style(
-                    fit_display(title + "─" * max(0, width - len(title)), width),
-                    "bright_black",
-                )
-            ]
+            where = f"{self.log_offset} line(s) above tail" if self.log_offset else "tail"
             end = len(log_lines) - self.log_offset
-            start = max(0, end - self._log_page_height)
-            body = log_lines[start:end]
-            lines.extend("  " + fit_display(line, width - 2) for line in body)
-            return lines
+            body = log_lines[max(0, end - self._log_page_height):end]
+            return [
+                self._rule(f"─ LOG job {job['id']} [{where}] ", width),
+                *("  " + fit_display(line, width - 2) for line in body),
+            ]
 
         job_map = self._flow_job_map(self._snapshot)
         content: List[str] = []
@@ -2627,20 +2578,11 @@ class QueueTUI:
         page_height = max(1, height - 1)
         self.detail_pages = max(1, (len(content) + page_height - 1) // page_height)
         self.detail_page = max(0, min(self.detail_page, self.detail_pages - 1))
-        page = self.detail_page + 1
         title = f"─ ▼ JOB {job['id']} DETAIL"
         if self.detail_pages > 1:
-            title += f" [{page}/{self.detail_pages} · [/] page]"
-        title += " "
-        lines = [
-            self._style(
-                fit_display(title + "─" * max(0, width - display_width(title)), width),
-                "bright_black",
-            )
-        ]
+            title += f" [{self.detail_page + 1}/{self.detail_pages} · [/] page]"
         start = self.detail_page * page_height
-        lines.extend(content[start : start + page_height])
-        return lines
+        return [self._rule(title + " ", width), *content[start : start + page_height]]
 
     def _add_click_regions(self, regions, base_row: int, shown_rows: int, width: int) -> None:
         """Place a pane's (row, start, end, target) hit boxes on the screen,
@@ -2961,16 +2903,11 @@ class QueueTUI:
             for row, position in self._node_line_targets.items()
             if row in row_map
         }
-        self._node_gpu_regions = [
-            (row_map[row], start_col, end_col, target)
-            for row, start_col, end_col, target in self._node_gpu_regions
-            if row in row_map
-        ]
-        self._node_header_regions = [
-            (row_map[row], start_col, end_col, target)
-            for row, start_col, end_col, target in self._node_header_regions
-            if row in row_map
-        ]
+        def remap(regions):
+            return [(row_map[row], *rest) for row, *rest in regions if row in row_map]
+
+        self._node_gpu_regions = remap(self._node_gpu_regions)
+        self._node_header_regions = remap(self._node_header_regions)
         return visible
 
     def render(self, state: Dict[str, Any]) -> str:
@@ -3279,20 +3216,14 @@ class QueueTUI:
         elif current and toggle_current:
             self._toggle_detail()
 
-    def _select_node_position(self, position: int) -> None:
-        if not (0 <= position < len(self.nodes)):
-            return
-        self.focus = "nodes"
-        self.node_index = position
-        self._cursor_gpu = None
-        self._resource_scroll = None
-        self._set_job_scope(self.nodes[position]["name"])
-
-    def _select_gpu(self, position: int, gpu_index: int) -> None:
+    def _select_node_position(self, position: int, gpu_index=None) -> None:
+        """Focus a node, or one of its GPUs, and scope the job table to it."""
         if not (0 <= position < len(self.nodes)):
             return
         node = self.nodes[position]
-        if not any(gpu["index"] == gpu_index for gpu in (node.get("gpus") or [])):
+        if gpu_index is not None and not any(
+            gpu["index"] == gpu_index for gpu in (node.get("gpus") or [])
+        ):
             return
         self.focus = "nodes"
         self.node_index = position
@@ -3306,9 +3237,7 @@ class QueueTUI:
         if not any(job.get("id") == job_id for job in pool):
             self.worker.set_notice(f"job {job_id} is no longer in the snapshot", "yellow")
             return False
-        self.job_scope_node = None
-        self.job_scope_gpu = None
-        self.job_scope_pool = None
+        self._set_scope()
         self.filter = "all"
         self.jobs = self._visible_jobs(snapshot)
         for position, job in enumerate(self.jobs):
@@ -3371,9 +3300,8 @@ class QueueTUI:
         if action == "menu":
             self._open_menu(value)
             return True
-        if action in {"detail", "log", "cancel", "requeue", "priority", "move"}:
-            if self.focus != "jobs":
-                return True
+        if action in _JOB_ACTIONS and self.focus != "jobs":
+            return True
         if action == "node_toggle" and self.focus != "nodes":
             return True
         if action == "help":
@@ -3391,13 +3319,8 @@ class QueueTUI:
         elif action == "log":
             self._toggle_log()
         elif action == "filter":
-            self.job_scope_node = None
-            self.job_scope_gpu = None
-            self.job_scope_pool = None
-            if value in FILTERS:
-                self.filter = value
-            else:
-                self.filter = FILTERS[(FILTERS.index(self.filter) + 1) % len(FILTERS)]
+            self._set_scope()
+            self.filter = value if value in FILTERS else _cycle(FILTERS, self.filter)
             self._reset_job_selection_for_view()
         elif action == "sort":
             if value in SORT_KEYS:
@@ -3407,9 +3330,7 @@ class QueueTUI:
                     self.sort_key = value
                     self.sort_reverse = False
             else:
-                self.sort_key = SORT_KEYS[
-                    (SORT_KEYS.index(self.sort_key) + 1) % len(SORT_KEYS)
-                ]
+                self.sort_key = _cycle(SORT_KEYS, self.sort_key)
                 self.sort_reverse = False
             if self._snapshot is not None:
                 self.jobs = self._visible_jobs(self._snapshot)
@@ -3438,28 +3359,20 @@ class QueueTUI:
                     )
         elif action == "procs":
             self._resource_scroll = None
-            self.proc_view = PROC_VIEWS[
-                (PROC_VIEWS.index(self.proc_view) + 1) % len(PROC_VIEWS)
-            ]
+            self.proc_view = _cycle(PROC_VIEWS, self.proc_view)
             # Process rows belong to the capacity view.  Switching here makes
             # `p` useful from the default flow view instead of changing hidden
             # state with no visible result.
             self.resource_view = "servers"
         elif action == "resource_view":
             self._resource_scroll = None
-            if value in RESOURCE_VIEWS:
-                self.resource_view = value
-            else:
-                self.resource_view = RESOURCE_VIEWS[
-                    (RESOURCE_VIEWS.index(self.resource_view) + 1)
-                    % len(RESOURCE_VIEWS)
-                ]
+            self.resource_view = (
+                value if value in RESOURCE_VIEWS else _cycle(RESOURCE_VIEWS, self.resource_view)
+            )
             if self.resource_view == "overview":
                 self.focus = "jobs"
         elif action == "theme":
-            self.theme = THEME_ORDER[
-                (THEME_ORDER.index(self.theme) + 1) % len(THEME_ORDER)
-            ]
+            self.theme = _cycle(THEME_ORDER, self.theme)
             # Persist over what is stored so the monitor TUI's own view
             # settings survive the write.
             try:
@@ -3534,11 +3447,11 @@ class QueueTUI:
             return True
         row = event.row - 1
         column = event.column - 1
-        target = None
-        for region_row, start, end, region_target in self._click_regions:
-            if region_row == row and start <= column <= end:
-                target = region_target
-                break
+        target = next(
+            (region_target for region_row, start, end, region_target in self._click_regions
+             if region_row == row and start <= column <= end),
+            None,
+        )
         inside_content = (
             not self._panel_framed
             or 2 <= column < (self.term.width or 100) - 2
@@ -3584,9 +3497,9 @@ class QueueTUI:
                 self.focus = "jobs"
             return True
         if kind == "gpu":
-            self._select_gpu(*value)
+            self._select_node_position(*value)
             return True
-        if kind in {"detail", "log", "cancel", "requeue", "priority", "move"}:
+        if kind in _JOB_ACTIONS:
             self.focus = "jobs"
         return self._activate(kind, value)
 
@@ -3618,20 +3531,13 @@ class QueueTUI:
                 self.detail_page = 0
             return True
         if command.action == "scope_node":
-            if self._cursor_gpu is None:
-                self._select_node_position(self.node_index)
-            else:
-                self._select_gpu(self.node_index, self._cursor_gpu)
+            self._select_node_position(self.node_index, self._cursor_gpu)
             return True
         if command.action == "scroll_detail":
             self._scroll_detail(command.value, page=True)
             return True
         if command.action == "reverse_sort":
-            self.sort_reverse = not self.sort_reverse
-            if self._snapshot is not None:
-                self.jobs = self._visible_jobs(self._snapshot)
-                self._reanchor_selection()
-            return True
+            return self._activate("sort", self.sort_key)
         if command.action == "escape":
             if not self._clear_job_scope():
                 self.pending_confirm = None
