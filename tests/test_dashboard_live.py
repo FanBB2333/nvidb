@@ -1,15 +1,20 @@
 """Regression tests for the web dashboard's live cache and log cache.
 
-These cover the parts of nvidb.dashboard that run without Dash/plotly
-installed (Dash is an optional dependency).
+Most cover the parts of nvidb.dashboard that run without Dash/plotly
+installed (Dash is an optional dependency); the rest skip without Dash.
 """
 
+import contextlib
+import json
+import sqlite3
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from nvidb import dashboard
 
@@ -123,3 +128,62 @@ def test_rolling_vram_range_fits_the_largest_gpu(monkeypatch):
     history = [{"ts": datetime(2026, 1, 1), "rows": rows}]
     _util_fig, mem_fig = dashboard._live_history_figs(history, "lab1", dashboard._pal("dark"))
     assert mem_fig.yaxes["range"] == [0, 72.0 * 1.05]
+
+
+def _make_log_db(path):
+    with contextlib.closing(sqlite3.connect(str(path))) as conn, conn:
+        conn.execute(
+            "CREATE TABLE log_sessions (id INTEGER PRIMARY KEY, start_time TEXT, end_time TEXT, status TEXT, "
+            "interval_seconds INTEGER, include_remote INTEGER)"
+        )
+        conn.execute(
+            "CREATE TABLE gpu_logs (id INTEGER PRIMARY KEY, session_id INTEGER, timestamp TEXT, node TEXT, "
+            "gpu_id INTEGER, name TEXT, fan_speed TEXT, util_gpu TEXT, util_mem TEXT, temperature TEXT, rx TEXT, "
+            "tx TEXT, power TEXT, memory_used TEXT, memory_total TEXT, processes TEXT)"
+        )
+        conn.execute("INSERT INTO log_sessions VALUES (1, '2026-01-01T00:00:00', NULL, 'running', 5, 0)")
+
+
+def _append_logs(path, timestamps):
+    with contextlib.closing(sqlite3.connect(str(path))) as conn, conn:
+        conn.executemany(
+            "INSERT INTO gpu_logs (session_id, timestamp, node, gpu_id, name, util_gpu, memory_used, processes) "
+            "VALUES (1, ?, 'lab1', 0, 'RTX 3090', '50%', '1000MiB', 'alice(1000M)')",
+            [(ts,) for ts in timestamps],
+        )
+
+
+def test_a_logged_session_is_parsed_once_per_window_until_new_rows_land(tmp_path, monkeypatch):
+    pytest.importorskip("dash")
+    from plotly.utils import PlotlyJSONEncoder
+
+    db = tmp_path / "gpu_log.db"
+    _make_log_db(db)
+    _append_logs(db, ["2026-01-01T00:00:00", "2026-01-01T00:00:05"])
+    # Every render re-reads the rows, as it does once the 5 s TTL lapses.
+    monkeypatch.setattr(dashboard, "_LOGS_TTL_SECONDS", 0)
+    monkeypatch.setattr(dashboard, "_logs_cache", {})
+    monkeypatch.setattr(dashboard, "_parsed_cache", OrderedDict())
+
+    parsed = []
+    parse_percent = dashboard._LOG_METRICS["util_gpu"]["parser"]
+    monkeypatch.setitem(dashboard._LOG_METRICS["util_gpu"], "parser", lambda v: parsed.append(v) or parse_percent(v))
+    shared = []
+    time_share = dashboard._user_time_share_df
+    monkeypatch.setattr(dashboard, "_user_time_share_df", lambda rows: shared.append(len(rows)) or time_share(rows))
+
+    def render(theme, snapshot_ts=None):
+        body = dashboard._render_session_body(db, 1, None, ["util_gpu"], None, snapshot_ts, theme)
+        return json.dumps(body, cls=PlotlyJSONEncoder)
+
+    assert "2 snapshots" in render("dark")
+    assert (len(parsed), shared) == (2, [2])
+
+    # A chart click or a theme switch changes no data, so nothing is parsed again.
+    render("light", snapshot_ts="2026-01-01T00:00:00")
+    assert (len(parsed), shared) == (2, [2])
+
+    # A session still recording shows its new rows.
+    _append_logs(db, ["2026-01-01T00:00:10"])
+    assert "3 snapshots" in render("light")
+    assert (len(parsed), shared) == (5, [2, 3])

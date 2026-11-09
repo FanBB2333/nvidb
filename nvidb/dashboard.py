@@ -11,7 +11,7 @@ import json
 import logging
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from datetime import datetime
 from pathlib import Path
 
@@ -531,6 +531,61 @@ def _sessions_df(db_path) -> pd.DataFrame:
 
 def _session_logs_df(db_path, session_id) -> pd.DataFrame:
     return _cached(("logs", str(db_path), int(session_id)), lambda: load_session_logs(db_path, int(session_id)))
+
+
+# Values parsed from a session window (its node set and time range), so a
+# render that only moves the snapshot, adds a metric or switches theme does
+# not parse the window again. Entries hold parsed values only, never the rows.
+_PARSED_CACHE_SIZE = 8
+_parsed_cache = OrderedDict()
+_parsed_lock = threading.Lock()
+
+
+class _ParsedWindow:
+    """Lazily filled values parsed from one window's rows. Renders share
+    them, so callers must only read what they get back."""
+
+    def __init__(self):
+        self._values = {}
+
+    def _get(self, key, compute):
+        with _parsed_lock:
+            if key in self._values:
+                return self._values[key]
+        value = compute()
+        with _parsed_lock:
+            return self._values.setdefault(key, value)
+
+    def metric(self, window_df, metric_key):
+        """`metric_key`'s parsed values, indexed like `window_df`."""
+        parser = _LOG_METRICS[metric_key]["parser"]
+        return self._get(("metric", metric_key), lambda: window_df[metric_key].map(parser))
+
+    def time_share(self, node_rows, node):
+        return self._get(("time_share", node), lambda: _user_time_share_df(node_rows))
+
+
+def _parsed_window(db_path, session_id, df_all, nodes, start_ts, end_ts) -> _ParsedWindow:
+    # Log rows are only ever appended, so the row count and the newest
+    # timestamp change whenever a session still recording gains rows.
+    key = (
+        str(db_path),
+        int(session_id),
+        len(df_all),
+        str(df_all["timestamp"].max()),
+        frozenset(nodes),
+        start_ts,
+        end_ts,
+    )
+    with _parsed_lock:
+        window = _parsed_cache.get(key)
+        if window is None:
+            window = _parsed_cache[key] = _ParsedWindow()
+            while len(_parsed_cache) > _PARSED_CACHE_SIZE:
+                _parsed_cache.popitem(last=False)
+        else:
+            _parsed_cache.move_to_end(key)
+        return window
 
 
 # ---------------------------------------------------------------------------
@@ -1196,7 +1251,7 @@ def _session_kpis(info):
     )
 
 
-def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal):
+def _node_section(node, df, parsed, parsed_window, snapshot, snapshot_ts, metrics_selected, pal):
     """One node's card: metric charts, user shares and the snapshot table."""
     node_rows = df[df["node"] == node]
     node_df = parsed[parsed["node"] == node]
@@ -1235,7 +1290,7 @@ def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal
     else:
         section.append(html.Div("No chart data (pick metrics above).", className="nv-caption", style={"margin": "8px 0"}))
 
-    share_fig = _time_share_fig(_user_time_share_df(node_rows), pal)
+    share_fig = _time_share_fig(parsed_window.time_share(node_rows, node), pal)
     vram_fig = _user_vram_fig(_user_memory_from_df(node_snapshot), pal, title="User VRAM @ snapshot")
     aux = [g for g in (
         dcc.Graph(figure=share_fig, config=_GRAPH_CONFIG) if share_fig else None,
@@ -1317,15 +1372,17 @@ def _render_session_body(db_path, session_id, nodes_selected, metrics_selected, 
     )
 
     # ---- parse metrics ----
+    parsed_window = _parsed_window(db_path, session_id, df_all, nodes_selected, start_ts, end_ts)
     metrics_selected = [m for m in (metrics_selected or []) if m in _LOG_METRICS]
     parsed = df[["timestamp", "node", "gpu_id"]].copy()
     for key in metrics_selected:
         if key in df.columns:
-            parsed[f"_v_{key}"] = df[key].map(_LOG_METRICS[key]["parser"])
+            parsed[f"_v_{key}"] = parsed_window.metric(df, key)
 
     snapshot = df[df["timestamp"] == snapshot_ts]
     node_sections = [
-        _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal) for node in _node_names(df)
+        _node_section(node, df, parsed, parsed_window, snapshot, snapshot_ts, metrics_selected, pal)
+        for node in _node_names(df)
     ]
     return html.Div([kpis, range_caption, *node_sections, _raw_data_view(df)])
 
