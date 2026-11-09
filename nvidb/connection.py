@@ -6374,12 +6374,14 @@ class NVClientPool:
         self._pending_process_signal = None
         self._apply_view_change()
 
+    @staticmethod
+    def _next_mode(modes, current):
+        return modes[(modes.index(current) + 1) % len(modes)]
+
     def _cycle_unified_sort_mode(self):
-        current_mode = self._get_unified_sort_mode()
-        next_index = (
-            self.UNIFIED_SORT_MODES.index(current_mode) + 1
-        ) % len(self.UNIFIED_SORT_MODES)
-        self._set_unified_sort_mode(self.UNIFIED_SORT_MODES[next_index])
+        self._set_unified_sort_mode(
+            self._next_mode(self.UNIFIED_SORT_MODES, self._get_unified_sort_mode())
+        )
 
     def _set_unified_sort_mode(self, mode):
         self.unified_sort_mode = mode
@@ -6389,11 +6391,9 @@ class NVClientPool:
         self._apply_view_change()
 
     def _cycle_unified_filter_mode(self):
-        current_mode = self._get_unified_filter_mode()
-        next_index = (
-            self.UNIFIED_FILTER_MODES.index(current_mode) + 1
-        ) % len(self.UNIFIED_FILTER_MODES)
-        self._set_unified_filter_mode(self.UNIFIED_FILTER_MODES[next_index])
+        self._set_unified_filter_mode(
+            self._next_mode(self.UNIFIED_FILTER_MODES, self._get_unified_filter_mode())
+        )
 
     def _set_unified_filter_mode(self, mode):
         self.unified_filter_mode = mode
@@ -6450,12 +6450,8 @@ class NVClientPool:
         return True
 
     def _cycle_unified_process_sort(self):
-        current = self._get_unified_process_sort_mode()
-        next_index = (
-            self.UNIFIED_PROCESS_SORT_MODES.index(current) + 1
-        ) % len(self.UNIFIED_PROCESS_SORT_MODES)
         return self._set_unified_process_sort(
-            self.UNIFIED_PROCESS_SORT_MODES[next_index]
+            self._next_mode(self.UNIFIED_PROCESS_SORT_MODES, self._get_unified_process_sort_mode())
         )
 
     def _adjust_unified_process_rows(self, delta):
@@ -6474,6 +6470,11 @@ class NVClientPool:
         self.unified_selected_process_pid = None
         self.unified_command_scroll = 0
         self._pending_process_signal = None
+
+    def _in_process_pane(self, action, *args, **kwargs):
+        """Enter the process pane, then act there; True if either changed."""
+        entered = self._enter_unified_process_pane()
+        return action(*args, **kwargs) or entered
 
     def _start_unified_process_filter(self):
         if self._unified_gpu_count == 0:
@@ -7069,21 +7070,17 @@ class NVClientPool:
             if key_text == "/":
                 return self._start_unified_process_filter()
             if key_text == "O":
-                entered = self._enter_unified_process_pane()
-                changed = self._set_unified_process_sort(
+                return self._in_process_pane(
+                    self._set_unified_process_sort,
                     self._get_unified_process_sort_mode(),
                     toggle=True,
                 )
-                return changed or entered
             if key_lower == "o" or key_name == "KEY_F6":
-                entered = self._enter_unified_process_pane()
-                return self._cycle_unified_process_sort() or entered
+                return self._in_process_pane(self._cycle_unified_process_sort)
             if key_text in {"+", "="}:
-                entered = self._enter_unified_process_pane()
-                return self._adjust_unified_process_rows(1) or entered
+                return self._in_process_pane(self._adjust_unified_process_rows, 1)
             if key_text == "-":
-                entered = self._enter_unified_process_pane()
-                return self._adjust_unified_process_rows(-1) or entered
+                return self._in_process_pane(self._adjust_unified_process_rows, -1)
             if key_lower == "p":
                 return self._toggle_unified_process_panel()
             if key_text == "i" or key_name == "KEY_F7":
@@ -7105,11 +7102,9 @@ class NVClientPool:
             if key_name == "KEY_LEFT" or key_lower == "h":
                 return self._set_unified_active_pane("gpu")
             if key_text == "[":
-                entered = self._enter_unified_process_pane()
-                return self._scroll_unified_command(-1) or entered
+                return self._in_process_pane(self._scroll_unified_command, -1)
             if key_text == "]":
-                entered = self._enter_unified_process_pane()
-                return self._scroll_unified_command(1) or entered
+                return self._in_process_pane(self._scroll_unified_command, 1)
 
             process_pane = (
                 self.unified_active_pane == "process"
