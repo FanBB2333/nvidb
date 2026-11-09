@@ -478,6 +478,11 @@ def _free_style(free_mb: int) -> Optional[str]:
     return None if free_mb >= 4096 else "yellow" if free_mb >= 1024 else "red"
 
 
+def _cycle(options, current):
+    """The option after `current`, wrapping around."""
+    return options[(options.index(current) + 1) % len(options)]
+
+
 class _Worker(threading.Thread):
     """Owns the scheduler: ticks, refreshes the snapshot, runs user actions."""
 
@@ -980,6 +985,12 @@ class QueueTUI:
             style = self._palette.get(style, style)
         return getattr(self.term, style)(text)
 
+    def _rule(self, title: str, width: int, style: str = "bright_black") -> str:
+        """A section title continued by a horizontal rule to `width`."""
+        return self._style(
+            fit_display(title + "─" * max(0, width - display_width(title)), width), style
+        )
+
     def _field_lines(
         self,
         label: str,
@@ -1178,9 +1189,8 @@ class QueueTUI:
     def _overview_node_lines(self, width: int) -> List[str]:
         """One compact, clickable summary per server, without GPU drill-down."""
         self._reset_node_regions()
-        title = f"─ SERVERS ({len(self.nodes)}) "
-        lines = [self._style(
-            fit_display(title + "─" * max(0, width - display_width(title)), width),
+        lines = [self._rule(
+            f"─ SERVERS ({len(self.nodes)}) ", width,
             "bold_cyan" if self.focus == "nodes" else "bright_black",
         )]
         running = {}
@@ -2502,11 +2512,7 @@ class QueueTUI:
         if self.resource_view == "overview":
             # Detail already has a visible button. Give this row to the list.
             return None
-        title = f"─ ▶ JOB {job['id']} DETAIL HIDDEN · Enter to show "
-        return self._style(
-            fit_display(title + "─" * max(0, width - display_width(title)), width),
-            "bright_black",
-        )
+        return self._rule(f"─ ▶ JOB {job['id']} DETAIL HIDDEN · Enter to show ", width)
 
     def _detail_lines(self, state: Dict[str, Any], width: int, height: int) -> List[str]:
         job = self.selected_job()
@@ -2520,37 +2526,21 @@ class QueueTUI:
             if not text:
                 self.log_offset = 0
                 self._log_max_offset = 0
-                title = f"─ LOG job {job['id']} [tail] "
-                lines = [
-                    self._style(
-                        fit_display(title + "─" * max(0, width - len(title)), width),
-                        "bright_black",
-                    )
+                return [
+                    self._rule(f"─ LOG job {job['id']} [tail] ", width),
+                    self._style("  (no output yet)" if fetched else "  (fetching…)", "bright_black"),
                 ]
-                placeholder = "  (no output yet)" if fetched else "  (fetching…)"
-                lines.append(self._style(placeholder, "bright_black"))
-                return lines
             log_lines = text.rstrip("\n").splitlines()
             self._log_page_height = max(1, height - 1)
             self._log_max_offset = max(0, len(log_lines) - self._log_page_height)
             self.log_offset = max(0, min(self.log_offset, self._log_max_offset))
-            title = f"─ LOG job {job['id']}"
-            if self.log_offset:
-                title += f" [{self.log_offset} line(s) above tail]"
-            else:
-                title += " [tail]"
-            title += " "
-            lines = [
-                self._style(
-                    fit_display(title + "─" * max(0, width - len(title)), width),
-                    "bright_black",
-                )
-            ]
+            where = f"{self.log_offset} line(s) above tail" if self.log_offset else "tail"
             end = len(log_lines) - self.log_offset
-            start = max(0, end - self._log_page_height)
-            body = log_lines[start:end]
-            lines.extend("  " + fit_display(line, width - 2) for line in body)
-            return lines
+            body = log_lines[max(0, end - self._log_page_height):end]
+            return [
+                self._rule(f"─ LOG job {job['id']} [{where}] ", width),
+                *("  " + fit_display(line, width - 2) for line in body),
+            ]
 
         job_map = self._flow_job_map(self._snapshot)
         content: List[str] = []
@@ -2627,20 +2617,11 @@ class QueueTUI:
         page_height = max(1, height - 1)
         self.detail_pages = max(1, (len(content) + page_height - 1) // page_height)
         self.detail_page = max(0, min(self.detail_page, self.detail_pages - 1))
-        page = self.detail_page + 1
         title = f"─ ▼ JOB {job['id']} DETAIL"
         if self.detail_pages > 1:
-            title += f" [{page}/{self.detail_pages} · [/] page]"
-        title += " "
-        lines = [
-            self._style(
-                fit_display(title + "─" * max(0, width - display_width(title)), width),
-                "bright_black",
-            )
-        ]
+            title += f" [{self.detail_page + 1}/{self.detail_pages} · [/] page]"
         start = self.detail_page * page_height
-        lines.extend(content[start : start + page_height])
-        return lines
+        return [self._rule(title + " ", width), *content[start : start + page_height]]
 
     def _add_click_regions(self, regions, base_row: int, shown_rows: int, width: int) -> None:
         """Place a pane's (row, start, end, target) hit boxes on the screen,
@@ -3394,10 +3375,7 @@ class QueueTUI:
             self.job_scope_node = None
             self.job_scope_gpu = None
             self.job_scope_pool = None
-            if value in FILTERS:
-                self.filter = value
-            else:
-                self.filter = FILTERS[(FILTERS.index(self.filter) + 1) % len(FILTERS)]
+            self.filter = value if value in FILTERS else _cycle(FILTERS, self.filter)
             self._reset_job_selection_for_view()
         elif action == "sort":
             if value in SORT_KEYS:
@@ -3407,9 +3385,7 @@ class QueueTUI:
                     self.sort_key = value
                     self.sort_reverse = False
             else:
-                self.sort_key = SORT_KEYS[
-                    (SORT_KEYS.index(self.sort_key) + 1) % len(SORT_KEYS)
-                ]
+                self.sort_key = _cycle(SORT_KEYS, self.sort_key)
                 self.sort_reverse = False
             if self._snapshot is not None:
                 self.jobs = self._visible_jobs(self._snapshot)
@@ -3438,28 +3414,20 @@ class QueueTUI:
                     )
         elif action == "procs":
             self._resource_scroll = None
-            self.proc_view = PROC_VIEWS[
-                (PROC_VIEWS.index(self.proc_view) + 1) % len(PROC_VIEWS)
-            ]
+            self.proc_view = _cycle(PROC_VIEWS, self.proc_view)
             # Process rows belong to the capacity view.  Switching here makes
             # `p` useful from the default flow view instead of changing hidden
             # state with no visible result.
             self.resource_view = "servers"
         elif action == "resource_view":
             self._resource_scroll = None
-            if value in RESOURCE_VIEWS:
-                self.resource_view = value
-            else:
-                self.resource_view = RESOURCE_VIEWS[
-                    (RESOURCE_VIEWS.index(self.resource_view) + 1)
-                    % len(RESOURCE_VIEWS)
-                ]
+            self.resource_view = (
+                value if value in RESOURCE_VIEWS else _cycle(RESOURCE_VIEWS, self.resource_view)
+            )
             if self.resource_view == "overview":
                 self.focus = "jobs"
         elif action == "theme":
-            self.theme = THEME_ORDER[
-                (THEME_ORDER.index(self.theme) + 1) % len(THEME_ORDER)
-            ]
+            self.theme = _cycle(THEME_ORDER, self.theme)
             # Persist over what is stored so the monitor TUI's own view
             # settings survive the write.
             try:
