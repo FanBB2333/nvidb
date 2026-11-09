@@ -433,10 +433,6 @@ class BaseClient(ABC):
         """Execute a command and return the output"""
         pass
 
-    def _chunked(self, items, chunk_size: int):
-        for i in range(0, len(items), chunk_size):
-            yield items[i : i + chunk_size]
-
     def get_pid_user_map(self, pids, chunk_size: int = 128):
         """Batch query pid -> username mapping via a single ps call (or a few chunked calls)."""
         details = self._query_pid_details(list(dict.fromkeys(pids)), ("pid", "user"), chunk_size)
@@ -454,8 +450,8 @@ class BaseClient(ABC):
     def _query_pid_details(self, pids, fields, chunk_size: int):
         selector = ",".join(f"{field}=" for field in fields)
         details = {}
-        for pid_chunk in self._chunked(pids, chunk_size):
-            pid_list = ",".join(pid_chunk)
+        for start in range(0, len(pids), chunk_size):
+            pid_list = ",".join(pids[start : start + chunk_size])
             output = self.execute_command(f"ps -o {selector} -p {pid_list}")
             for line in output.splitlines():
                 # strip() first: the maxsplit tail keeps trailing whitespace.
@@ -833,14 +829,11 @@ class BaseClient(ABC):
                 gpu_instance_id = process.get("gpu_instance_id")
                 compute_instance_id = process.get("compute_instance_id")
 
-                memory_value = 0
-                if used_memory != "N/A":
-                    try:
-                        memory_value = int(
-                            float(str(used_memory).replace("MiB", "").strip())
-                        )
-                    except (TypeError, ValueError):
-                        memory_value = 0
+                try:
+                    memory_value = int(float(str(used_memory).replace("MiB", "").strip()))
+                except (TypeError, ValueError):
+                    # "N/A" and other non-numeric readings count as nothing.
+                    memory_value = 0
 
                 pid_str = str(pid).strip()
                 if pid_str and pid_str != "N/A":
@@ -849,11 +842,9 @@ class BaseClient(ABC):
                         pids.append(pid_str)
 
                 entry = {
-                    "gpu_instance_id": (
-                        gpu_instance_id if gpu_instance_id is not None else "N/A"
-                    ),
+                    "gpu_instance_id": "N/A" if gpu_instance_id is None else gpu_instance_id,
                     "compute_instance_id": (
-                        compute_instance_id if compute_instance_id is not None else "N/A"
+                        "N/A" if compute_instance_id is None else compute_instance_id
                     ),
                     "pid": pid,
                     "type": process.get("type") or "N/A",
