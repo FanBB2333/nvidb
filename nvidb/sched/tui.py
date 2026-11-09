@@ -471,6 +471,8 @@ JOB_COLUMNS = (
 RIGHT_ALIGNED_COLUMNS = frozenset({"ID", "PRI", "VRAM", "USED", "TIME", "RC"})
 
 CONFIRM_SECONDS = 5.0
+# Actions on the selected job; they need the job pane focused.
+_JOB_ACTIONS = frozenset({"detail", "log", "cancel", "requeue", "priority", "move"})
 
 
 def _free_style(free_mb: int) -> Optional[str]:
@@ -919,10 +921,12 @@ class QueueTUI:
             )
         return node_name == self.job_scope_node and gpu_index == self.job_scope_gpu
 
+    def _set_scope(self, node=None, gpu=None, pool=None) -> None:
+        """Scope the job table to a node/GPU, a queue pool, or (no args) nothing."""
+        self.job_scope_node, self.job_scope_gpu, self.job_scope_pool = node, gpu, pool
+
     def _set_pool_scope(self, pool: str) -> None:
-        self.job_scope_node = None
-        self.job_scope_gpu = None
-        self.job_scope_pool = pool
+        self._set_scope(pool=pool)
         self.sort_key = "queue"
         self.sort_reverse = False
         self.focus = "jobs"
@@ -955,17 +959,13 @@ class QueueTUI:
             and gpu_index == self.job_scope_gpu
         ):
             return
-        self.job_scope_node = node_name
-        self.job_scope_gpu = gpu_index
-        self.job_scope_pool = None
+        self._set_scope(node_name, gpu_index)
         self._reset_job_selection_for_view()
 
     def _clear_job_scope(self) -> bool:
         if self._scope_label() is None:
             return False
-        self.job_scope_node = None
-        self.job_scope_gpu = None
-        self.job_scope_pool = None
+        self._set_scope()
         self._reset_job_selection_for_view()
         return True
 
@@ -3260,20 +3260,14 @@ class QueueTUI:
         elif current and toggle_current:
             self._toggle_detail()
 
-    def _select_node_position(self, position: int) -> None:
-        if not (0 <= position < len(self.nodes)):
-            return
-        self.focus = "nodes"
-        self.node_index = position
-        self._cursor_gpu = None
-        self._resource_scroll = None
-        self._set_job_scope(self.nodes[position]["name"])
-
-    def _select_gpu(self, position: int, gpu_index: int) -> None:
+    def _select_node_position(self, position: int, gpu_index=None) -> None:
+        """Focus a node, or one of its GPUs, and scope the job table to it."""
         if not (0 <= position < len(self.nodes)):
             return
         node = self.nodes[position]
-        if not any(gpu["index"] == gpu_index for gpu in (node.get("gpus") or [])):
+        if gpu_index is not None and not any(
+            gpu["index"] == gpu_index for gpu in (node.get("gpus") or [])
+        ):
             return
         self.focus = "nodes"
         self.node_index = position
@@ -3287,9 +3281,7 @@ class QueueTUI:
         if not any(job.get("id") == job_id for job in pool):
             self.worker.set_notice(f"job {job_id} is no longer in the snapshot", "yellow")
             return False
-        self.job_scope_node = None
-        self.job_scope_gpu = None
-        self.job_scope_pool = None
+        self._set_scope()
         self.filter = "all"
         self.jobs = self._visible_jobs(snapshot)
         for position, job in enumerate(self.jobs):
@@ -3352,9 +3344,8 @@ class QueueTUI:
         if action == "menu":
             self._open_menu(value)
             return True
-        if action in {"detail", "log", "cancel", "requeue", "priority", "move"}:
-            if self.focus != "jobs":
-                return True
+        if action in _JOB_ACTIONS and self.focus != "jobs":
+            return True
         if action == "node_toggle" and self.focus != "nodes":
             return True
         if action == "help":
@@ -3372,9 +3363,7 @@ class QueueTUI:
         elif action == "log":
             self._toggle_log()
         elif action == "filter":
-            self.job_scope_node = None
-            self.job_scope_gpu = None
-            self.job_scope_pool = None
+            self._set_scope()
             self.filter = value if value in FILTERS else _cycle(FILTERS, self.filter)
             self._reset_job_selection_for_view()
         elif action == "sort":
@@ -3552,9 +3541,9 @@ class QueueTUI:
                 self.focus = "jobs"
             return True
         if kind == "gpu":
-            self._select_gpu(*value)
+            self._select_node_position(*value)
             return True
-        if kind in {"detail", "log", "cancel", "requeue", "priority", "move"}:
+        if kind in _JOB_ACTIONS:
             self.focus = "jobs"
         return self._activate(kind, value)
 
@@ -3586,20 +3575,13 @@ class QueueTUI:
                 self.detail_page = 0
             return True
         if command.action == "scope_node":
-            if self._cursor_gpu is None:
-                self._select_node_position(self.node_index)
-            else:
-                self._select_gpu(self.node_index, self._cursor_gpu)
+            self._select_node_position(self.node_index, self._cursor_gpu)
             return True
         if command.action == "scroll_detail":
             self._scroll_detail(command.value, page=True)
             return True
         if command.action == "reverse_sort":
-            self.sort_reverse = not self.sort_reverse
-            if self._snapshot is not None:
-                self.jobs = self._visible_jobs(self._snapshot)
-                self._reanchor_selection()
-            return True
+            return self._activate("sort", self.sort_key)
         if command.action == "escape":
             if not self._clear_job_scope():
                 self.pending_confirm = None
