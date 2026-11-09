@@ -339,29 +339,25 @@ class JobExecutor:
         result = self.transport.run(
             _build_launch_command(run_dir, script), timeout=timeout
         )
-        pid = _parse_marker_int(result.stdout, "NVIDB_PID=")
-        pgid = _parse_marker_int(result.stdout, "NVIDB_PGID=")
-        isolated = _parse_marker_int(result.stdout, "NVIDB_SETSID=") == 1
-        adopted = _parse_marker_int(result.stdout, "NVIDB_ADOPTED=") == 1
-        if _parse_marker_int(result.stdout, "NVIDB_REJECTED=") == 1:
+        markers = _parse_markers(result.stdout)
+        if markers.get("NVIDB_REJECTED") == 1:
             raise LaunchRejected(
                 f"{self.transport.name}: job {job_id} launch rejected: "
                 f"{(result.stderr or result.stdout).strip()[:400]}"
             )
-        acknowledged = (_parse_marker_int(result.stdout, "NVIDB_ACKNOWLEDGED=") == 1
-                        or _parse_marker_int(result.stdout, "NVIDB_CANCELLED=") == 1)
+        acknowledged = 1 in (markers.get("NVIDB_ACKNOWLEDGED"), markers.get("NVIDB_CANCELLED"))
         if result.exit_status != 0 or not acknowledged:
             raise TransportError(
                 f"{self.transport.name}: job {job_id} did not report a pid: "
                 f"{(result.stderr or result.stdout).strip()[:400]}"
             )
         return LaunchResult(
-            pid=pid,
+            pid=markers.get("NVIDB_PID"),
             # Without a private session the group belongs to someone else's
             # shell, so the caller only ever gets a pgid it is safe to kill.
-            pgid=pgid if isolated else None,
+            pgid=markers.get("NVIDB_PGID") if markers.get("NVIDB_SETSID") == 1 else None,
             run_dir=run_dir,
-            adopted=adopted,
+            adopted=markers.get("NVIDB_ADOPTED") == 1,
         )
 
     def probe(self, specs: Iterable, *, timeout: float = 30.0) -> NodeProbe:
@@ -432,25 +428,21 @@ class JobExecutor:
         """
         if not run_dir:
             return False
-        if not pid:
-            return self._terminate_unconfirmed(run_dir, grace=grace, timed_out=timed_out)
-        script = build_termination_command(
-            run_dir, pid=pid, pgid=pgid, grace=grace, timed_out=timed_out,
-        )
-        result = self.transport.run(script, timeout=20)
+        if pid:
+            command = build_termination_command(
+                run_dir, pid=pid, pgid=pgid, grace=grace, timed_out=timed_out,
+            )
+            failure = "could not stop job"
+        else:
+            # Resolve and stop an unconfirmed attempt under its launch lock.
+            command = _with_launch_lock(run_dir, build_termination_command(
+                run_dir, pid=None, pgid=None, grace=grace, timed_out=timed_out, seal=not timed_out,
+            ))
+            failure = "could not cancel launch"
+        result = self.transport.run(command, timeout=20)
         if result.exit_status != 0:
-            raise TransportError(f"{self.transport.name}: could not stop job: {result.stderr.strip()}")
-        return _parse_marker_int(result.stdout, "NVIDB_REAPED=") == 1
-
-    def _terminate_unconfirmed(self, run_dir: str, *, grace: int, timed_out: bool) -> bool:
-        """Resolve and stop an unconfirmed attempt under its launch lock."""
-        script = build_termination_command(
-            run_dir, pid=None, pgid=None, grace=grace, timed_out=timed_out, seal=not timed_out,
-        )
-        result = self.transport.run(_with_launch_lock(run_dir, script), timeout=20)
-        if result.exit_status != 0:
-            raise TransportError(f"{self.transport.name}: could not cancel launch: {result.stderr.strip()}")
-        return _parse_marker_int(result.stdout, "NVIDB_REAPED=") == 1
+            raise TransportError(f"{self.transport.name}: {failure}: {result.stderr.strip()}")
+        return _parse_markers(result.stdout).get("NVIDB_REAPED") == 1
 
     def request_timeout(self, *, run_dir: str, pid: Optional[int],
                         pgid: Optional[int] = None) -> bool:
@@ -476,8 +468,7 @@ class JobExecutor:
 
     def read_result(self, run_dir: str):
         """Read the optional `result.json` a job may leave for its consumers."""
-        raw = self.transport.read_file(f"{run_dir}/result.json")
-        raw = raw.strip()
+        raw = self.transport.read_file(f"{run_dir}/result.json").strip()
         if not raw:
             return None
         try:
@@ -486,30 +477,27 @@ class JobExecutor:
             return {"raw": raw[:4000]}
 
 
-def _parse_marker_int(text: str, marker: str) -> Optional[int]:
+def _parse_markers(text: str) -> Dict[str, Optional[int]]:
+    """Map each `NAME=value` line to its value as an int; the first line wins."""
+    markers: Dict[str, Optional[int]] = {}
     for line in (text or "").splitlines():
-        line = line.strip()
-        if line.startswith(marker):
-            return _maybe_int(line[len(marker):])
-    return None
+        name, sep, value = line.strip().partition("=")
+        if sep:
+            markers.setdefault(name, _maybe_int(value))
+    return markers
 
 
 def parse_probe_output(text: str) -> NodeProbe:
     """Parse the two-section probe payload into structured state."""
+    sections = {PROBE_MARKER: "jobs", PS_MARKER: "ps", DISK_MARKER: "disk"}
     probe = NodeProbe()
     section = None
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        if line == PROBE_MARKER:
-            section = "jobs"
-            continue
-        if line == PS_MARKER:
-            section = "ps"
-            continue
-        if line == DISK_MARKER:
-            section = "disk"
+        if line in sections:
+            section = sections[line]
             continue
         if section == "jobs" and line.startswith("STAT|"):
             # Only the id is delimited; the rest is the status text verbatim.
@@ -563,10 +551,7 @@ def parse_probe_output(text: str) -> NodeProbe:
 
 
 def _maybe_int(value: str) -> Optional[int]:
-    value = (value or "").strip()
-    if not value:
-        return None
     try:
-        return int(value)
+        return int((value or "").strip())
     except ValueError:
         return None

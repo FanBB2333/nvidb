@@ -233,7 +233,7 @@ def test_ignore_hides_a_node_until_it_is_explicitly_requested(
 ):
     conn = dbm.open_db(queue_db)
     try:
-        dbm.upsert_node(conn, "training-A100", hostname="10.0.0.42")
+        dbm.upsert_node(conn, "training-A100", hostname="192.0.2.42")
     finally:
         conn.close()
 
@@ -269,7 +269,7 @@ def test_ignore_hides_a_node_until_it_is_explicitly_requested(
 def test_ignore_refuses_to_abandon_a_running_job(parser, queue_db, capsys):
     conn = dbm.open_db(queue_db)
     try:
-        dbm.upsert_node(conn, "busy-node", hostname="10.0.0.1")
+        dbm.upsert_node(conn, "busy-node", hostname="192.0.2.1")
         job_id = dbm.insert_job(conn, command="train")
         dbm.update_job(conn, job_id, state="running", node="busy-node")
     finally:
@@ -292,7 +292,7 @@ def test_ignore_waits_for_an_active_scheduler_tick(parser, queue_db, capsys):
     conn = dbm.open_db(queue_db)
     tick_owner = f"{socket.gethostname()}:{os.getpid()}"
     try:
-        dbm.upsert_node(conn, "busy-node", hostname="10.0.0.1")
+        dbm.upsert_node(conn, "busy-node", hostname="192.0.2.1")
         # The command runs in the same process as this simulated tick. Its
         # administrative lease still needs a distinct owner to avoid treating
         # the scheduler's lease as reentrant.

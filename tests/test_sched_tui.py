@@ -133,7 +133,7 @@ def _snapshot(jobs=None, recent=None, nodes=None, lanes=None, counts=_MISSING):
         else [
             {
                 "name": "big-node",
-                "hostname": "10.0.0.1",
+                "hostname": "192.0.2.1",
                 "port": 22,
                 "username": "u",
                 "state": "up",
@@ -146,7 +146,7 @@ def _snapshot(jobs=None, recent=None, nodes=None, lanes=None, counts=_MISSING):
             },
             {
                 "name": "small-node",
-                "hostname": "10.0.0.2",
+                "hostname": "192.0.2.2",
                 "port": 2222,
                 "username": "u",
                 "state": "up",
@@ -990,7 +990,7 @@ def test_a_node_compresses_to_a_single_line_when_the_width_allows():
     line = next(line for line in output.splitlines() if "big-node" in line)
     assert "1× RTX PRO 6000" in line
     assert "G0 " in line and "67.4G/71.7G" in line
-    assert "10.0.0.1" in line and _content_line(line).rstrip().endswith("up")
+    assert "192.0.2.1" in line and _content_line(line).rstrip().endswith("up")
 
 
 def test_a_thin_rule_separates_node_rows():
