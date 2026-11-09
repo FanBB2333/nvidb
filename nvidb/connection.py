@@ -1733,11 +1733,14 @@ class NVClientPool:
             return stats, system_info, {}, {}
 
         # Compact rx/tx display, cut to the column width limit.
-        stats['rx'] = [format_bandwidth(*extract_value_and_unit(value))[:11] for value in stats['rx_util']]
-        stats['tx'] = [format_bandwidth(*extract_value_and_unit(value))[:11] for value in stats['tx_util']]
+        for column in ('rx', 'tx'):
+            stats[column] = [format_bandwidth(*extract_value_and_unit(value))[:11] for value in stats[f'{column}_util']]
         self._add_pcie_link_columns(stats)
         stats['power'] = [_power_cell(row) for _, row in stats.iterrows()]
-        stats['memory[used/total]'] = [f"{'/'.join(extract_numbers(row['used']))}/{'/'.join(extract_numbers(row['total']))}" for _, row in stats.iterrows()]
+        stats['memory[used/total]'] = [
+            f"{'/'.join(extract_numbers(used))}/{'/'.join(extract_numbers(total))}"
+            for used, total in zip(stats['used'], stats['total'])
+        ]
 
         # Add process information as a column (batch pid->user lookup to avoid per-process SSH calls)
         process_list = []
@@ -1798,7 +1801,7 @@ class NVClientPool:
                     process_list.append("-")
         except Exception as e:
             logging.warning(f"Failed to get process info: {e}")
-            process_list = ["-" for _ in range(len(stats))]
+            process_list = ["-"] * len(stats)
             user_summary_for_client = {}
             per_gpu_process_details = {}
 
@@ -1903,6 +1906,7 @@ class NVClientPool:
             )
 
             system_info_header = ""
+            advanced_supported = system_info.get("advanced_supported") is True
             if system_info:
                 source_display = with_detail(
                     system_info.get("data_source", "N/A"),
@@ -1914,7 +1918,7 @@ class NVClientPool:
                 advanced_display = ""
                 adv_source = system_info.get("advanced_source")
                 if adv_source:
-                    if system_info.get("advanced_supported") is True:
+                    if advanced_supported:
                         advanced_display = " · Advanced " + with_detail(
                             adv_source, system_info.get("advanced_source_detail")
                         )
@@ -1934,7 +1938,6 @@ class NVClientPool:
                 )
 
             advanced_block = ""
-            advanced_supported = system_info.get("advanced_supported") is True
             advanced_df = system_info.get("advanced_metrics")
             if advanced_supported and isinstance(advanced_df, pd.DataFrame) and not advanced_df.empty:
                 try:
@@ -2226,14 +2229,8 @@ class NVClientPool:
         if mode == "errors":
             return table.iloc[0:0].copy()
 
-        matches = []
-        for _, row in table.iterrows():
-            capacity = self._unified_gpu_capacity(row)
-            matches.append(
-                capacity["available"]
-                if mode == "available"
-                else capacity["busy"]
-            )
+        # The remaining modes ("available", "busy") each name a capacity flag.
+        matches = [self._unified_gpu_capacity(row)[mode] for _, row in table.iterrows()]
         return table.loc[matches].reset_index(drop=True)
 
     def _sort_unified_gpu_table(self, table):
@@ -2247,20 +2244,19 @@ class NVClientPool:
             self._unified_gpu_capacity(row)
             for _, row in sorted_table.iterrows()
         ]
+        # Unknown load sorts last: below 0% when ranking by utilization,
+        # above 100% when looking for idle GPUs.
+        unknown = -1 if mode == "utilization" else 101
         sorted_table["_nvidb_order"] = range(len(sorted_table))
         sorted_table["_nvidb_available"] = [
             1 if values["available"] else 0 for values in capacity
         ]
         sorted_table["_nvidb_util"] = [
-            values["utilization"]
-            if values["utilization"] is not None
-            else (-1 if mode == "utilization" else 101)
+            values["utilization"] if values["utilization"] is not None else unknown
             for values in capacity
         ]
         sorted_table["_nvidb_memory"] = [
-            values["memory_percent"]
-            if values["memory_percent"] is not None
-            else (-1 if mode == "utilization" else 101)
+            values["memory_percent"] if values["memory_percent"] is not None else unknown
             for values in capacity
         ]
         sorted_table["_nvidb_free"] = [
@@ -2558,16 +2554,10 @@ class NVClientPool:
         client_details = meta.get("process_details_by_client", {}).get(client_index, {})
         return list(client_details.get(str(selected_row.get("GPU", "")), []))
 
-    def _get_sorted_unified_processes(
-        self,
-        raw_stats_by_client,
-        selected_row,
-    ):
-        processes = self._get_unified_process_details(
-            raw_stats_by_client,
-            selected_row,
+    def _get_sorted_unified_processes(self, raw_stats_by_client, selected_row):
+        return self._filter_and_sort_processes(
+            self._get_unified_process_details(raw_stats_by_client, selected_row)
         )
-        return self._filter_and_sort_processes(processes)
 
     def _filter_and_sort_processes(self, processes):
         """Apply the active view to cached rows without mutating the source."""
@@ -2607,9 +2597,7 @@ class NVClientPool:
 
     def _get_unified_process_sort_mode(self):
         mode = self.unified_process_sort_mode
-        if mode in self.UNIFIED_PROCESS_SORT_MODES:
-            return mode
-        return "vram"
+        return mode if mode in self.UNIFIED_PROCESS_SORT_MODES else "vram"
 
     @staticmethod
     def _process_elapsed_seconds(value):
@@ -2811,16 +2799,7 @@ class NVClientPool:
 
         rows = [(title, colored(title, "cyan", attrs=["bold"]))]
 
-        def metric_row(
-            label,
-            key,
-            formatter,
-            maximum,
-            color,
-            samples,
-            *,
-            minimum=0,
-        ):
+        def metric_row(label, key, formatter, maximum, color, samples, *, minimum=0):
             values = [sample.get(key) for sample in samples]
             known = [float(value) for value in values if value is not None]
             if not known:
@@ -2852,73 +2831,23 @@ class NVClientPool:
             )
             return plain, styled
 
+        whole_percent = "{:.0f}%".format
+        tenth_percent = "{:.1f}%".format
         if include_gpu:
-            rows.extend(
-                [
-                    metric_row(
-                        "GPU U",
-                        "utilization",
-                        lambda value: f"{value:.0f}%",
-                        100,
-                        "green",
-                        gpu_history,
-                    ),
-                    metric_row(
-                        "GPU M",
-                        "memory",
-                        lambda value: f"{value:.0f}%",
-                        100,
-                        "cyan",
-                        gpu_history,
-                    ),
-                    metric_row(
-                        "GPU T",
-                        "temperature",
-                        lambda value: f"{value:.0f}C",
-                        100,
-                        "red",
-                        gpu_history,
-                        minimum=20,
-                    ),
-                ]
-            )
-
-        rows.extend(
-            [
+            rows += [
+                metric_row("GPU U", "utilization", whole_percent, 100, "green", gpu_history),
+                metric_row("GPU M", "memory", whole_percent, 100, "cyan", gpu_history),
                 metric_row(
-                    "CPU",
-                    "cpu_percent",
-                    lambda value: f"{value:.1f}%",
-                    100,
-                    "magenta",
-                    history,
-                ),
-                metric_row(
-                    "VRAM",
-                    "gpu_vram_percent",
-                    lambda value: f"{value:.1f}%",
-                    100,
-                    "blue",
-                    history,
-                ),
-                metric_row(
-                    "RAM",
-                    "mem_percent",
-                    lambda value: f"{value:.1f}%",
-                    100,
-                    "yellow",
-                    history,
-                ),
-                metric_row(
-                    "RSS",
-                    "rss_kb",
-                    self._format_memory_kb,
-                    1,
-                    "light_grey",
-                    history,
+                    "GPU T", "temperature", "{:.0f}C".format, 100, "red", gpu_history,
+                    minimum=20,
                 ),
             ]
-        )
+        rows += [
+            metric_row("CPU", "cpu_percent", tenth_percent, 100, "magenta", history),
+            metric_row("VRAM", "gpu_vram_percent", tenth_percent, 100, "blue", history),
+            metric_row("RAM", "mem_percent", tenth_percent, 100, "yellow", history),
+            metric_row("RSS", "rss_kb", self._format_memory_kb, 1, "light_grey", history),
+        ]
         return rows
 
     def _format_unified_process_details(
@@ -3170,22 +3099,15 @@ class NVClientPool:
                 "state": state,
                 "command": command,
             }
+            vram_color = self._threshold_color(gpu_percent, 50, 80)
             colors = {
                 "sel": "cyan",
                 "pid": "light_grey",
                 "user": "light_grey",
-                "vram": self._threshold_color(
-                    gpu_percent, 50, 80
-                ),
-                "gpu": self._threshold_color(
-                    gpu_percent, 50, 80
-                ),
-                "cpu": self._threshold_color(
-                    cpu_percent, 70, 100
-                ),
-                "mem": self._threshold_color(
-                    mem_percent, 20, 40
-                ),
+                "vram": vram_color,
+                "gpu": vram_color,
+                "cpu": self._threshold_color(cpu_percent, 70, 100),
+                "mem": self._threshold_color(mem_percent, 20, 40),
                 "rss": "dark_grey",
                 "time": "dark_grey",
                 "state": self._process_state_color(state),
@@ -3382,16 +3304,14 @@ class NVClientPool:
             (f"Elapsed {process.get('elapsed') or '-'}", "dark_grey"),
         ]
         if not compact_history:
-            usage_rows = panel.fields("Usage", usage_fields)
+            field_rows = panel.fields("Usage", usage_fields)
             if ultra_compact:
-                usage_rows = usage_rows[:1]
-            for plain, styled in usage_rows:
+                field_rows = field_rows[:1]
+            if not compact_layout:
+                field_rows += panel.fields("Details", detail_fields)
+            for plain, styled in field_rows:
                 process_line_map[len(lines)] = selected_index
                 lines.append(panel.line(plain, styled))
-            if not compact_layout:
-                for plain, styled in panel.fields("Details", detail_fields):
-                    process_line_map[len(lines)] = selected_index
-                    lines.append(panel.line(plain, styled))
 
         command = str(
             process.get("command") or process.get("process_name") or "N/A"
@@ -3683,18 +3603,15 @@ class NVClientPool:
                 )
 
         with self._unified_history_lock:
-            for key, sample in gpu_samples:
-                history = self._unified_gpu_history.setdefault(
-                    key,
-                    deque(maxlen=self._HISTORY_SAMPLES),
-                )
-                history.append(sample)
-            for key, sample in process_samples:
-                history = self._unified_process_history.setdefault(
-                    key,
-                    deque(maxlen=self._HISTORY_SAMPLES),
-                )
-                history.append(sample)
+            for store, samples in (
+                (self._unified_gpu_history, gpu_samples),
+                (self._unified_process_history, process_samples),
+            ):
+                for key, sample in samples:
+                    history = store.get(key)
+                    if history is None:
+                        history = store[key] = deque(maxlen=self._HISTORY_SAMPLES)
+                    history.append(sample)
 
             # PID churn should not grow a long-running TUI without bound. Keep
             # exited-process history around for an hour so a just-finished job
@@ -3716,9 +3633,7 @@ class NVClientPool:
     def _get_unified_process_history(self, selected_row, process):
         key = self._unified_process_history_key(selected_row, process)
         with self._unified_history_lock:
-            return list(
-                self._unified_process_history.get(key, ())
-            )
+            return list(self._unified_process_history.get(key, ()))
 
     @staticmethod
     def _sparkline(values, *, minimum, maximum, width):
