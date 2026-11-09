@@ -3201,11 +3201,10 @@ class Scheduler:
         if job.gpus <= 0:
             return True
         by_index = {budget.index: budget for budget in budgets.get(node.name, [])}
-        for index in lane.gpu_ids:
-            budget = by_index.get(index)
-            if budget is None or not budget.fits(job.vram_mb, max_jobs):
-                return False
-        return True
+        return all(
+            index in by_index and by_index[index].fits(job.vram_mb, max_jobs)
+            for index in lane.gpu_ids
+        )
 
     def _attempt_launch(
         self,
@@ -3272,12 +3271,13 @@ class Scheduler:
             lane = dbm.get_lane(self.conn, job.lane)
             if lane is None:
                 return None
+            lane_gpus = set(lane.gpu_ids)
             gpu_inventory = [
-                (node, [gpu for gpu in node.gpus if gpu.index in set(lane.gpu_ids)])
+                (node, [gpu for gpu in node.gpus if gpu.index in lane_gpus])
                 for node in candidates
                 if node.name == lane.node
             ]
-            if not gpu_inventory or not any(gpus for _node, gpus in gpu_inventory):
+            if not any(gpus for _node, gpus in gpu_inventory):
                 return None  # the lane's cards are not in view yet
         else:
             gpu_inventory = [
@@ -3488,11 +3488,7 @@ class Scheduler:
                 )
                 chosen = usable[: job.gpus]
             slack = sum(budget.free_mb for budget in chosen)
-            rank = (
-                (-slack, min(b.util_percent for b in chosen))
-                if spread
-                else (slack, min(b.util_percent for b in chosen))
-            )
+            rank = (-slack if spread else slack, min(b.util_percent for b in chosen))
             if best_choice is None or rank < best_choice[0]:
                 best_choice = (rank, node.name, [budget.index for budget in chosen])
 
