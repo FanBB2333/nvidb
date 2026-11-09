@@ -4158,10 +4158,9 @@ class NVClientPool:
             node, hostname = self._client_table_identity(idx)
             stats, system_info = raw_stats_by_client.get(idx, (pd.DataFrame(), {}))
             if system_info.get("error"):
-                message = system_info.get("error", "Error")
                 # A node that dropped off must not read like a node that simply
                 # has no NVIDIA GPU, so it keeps the red marker of a real error.
-                lines.append(colored(f"! {node} ({hostname}): {message}", "red"))
+                lines.append(colored(f"! {node} ({hostname}): {system_info['error']}", "red"))
             elif idx not in raw_stats_by_client or system_info.get("loading"):
                 if not errors_only and self.debug:
                     lines.append(f"- {node} ({hostname}): {self._node_monitor_text(system_info)}")
@@ -4434,12 +4433,9 @@ class NVClientPool:
             return ["Unified GPU table"] + (["Loading GPU data..."] if self.debug else [])
 
         source_table = self._build_unified_gpu_table(raw_stats_by_client)
-        if source_table.empty:
-            node_count = 0
-        else:
-            node_count = len(
-                source_table[["Node", "Hostname"]].drop_duplicates()
-            )
+        node_count = (
+            0 if source_table.empty else len(source_table[["Node", "Hostname"]].drop_duplicates())
+        )
         node_total = len(self._compute_node_indices(raw_stats_by_client))
         detailed = self.unified_detailed
         terminal_size = _terminal_size()
@@ -4538,14 +4534,8 @@ class NVClientPool:
         gpu_count_display = str(len(source_table))
         if filter_mode != "all":
             gpu_count_display = f"{len(filtered_table)}/{len(source_table)}"
-        gpu_pane_focused = (
-            self.unified_active_pane == "gpu"
-        )
-        focus_prefix = (
-            "Focus GPU/node"
-            if gpu_pane_focused
-            else "Focus process"
-        )
+        gpu_pane_focused = self.unified_active_pane == "gpu"
+        focus_prefix = "Focus GPU/node" if gpu_pane_focused else "Focus process"
         if detailed and terminal_width < 60:
             focus_prefix = "F:GPU" if gpu_pane_focused else "F:PROC"
             compact_page = page_status.removeprefix("Rows ")
@@ -4560,11 +4550,7 @@ class NVClientPool:
                 f"Nodes {node_count}/{node_total}{page_suffix}"
             )
         else:
-            title_with_focus = (
-                f"{focus_prefix} · {title}"
-                if detailed
-                else title
-            )
+            title_with_focus = f"{focus_prefix} · {title}" if detailed else title
             title_line = (
                 f"{title_with_focus} · GPUs {gpu_count_display} · "
                 f"Nodes with GPU {node_count}/{node_total}{page_suffix}"
@@ -4645,25 +4631,13 @@ class NVClientPool:
                 command_line_map=command_line_map,
                 action_regions=action_regions,
             )
-            self._body_click_targets.update(
-                {
-                    process_offset + line_index: ("process", process_index)
-                    for line_index, process_index in process_line_map.items()
-                }
-            )
-            self._body_click_targets.update(
-                {
-                    process_offset + line_index: ("command", process_index)
-                    for line_index, process_index in command_line_map.items()
-                }
-            )
-            self._body_click_regions.extend(
-                (
-                    process_offset + line_index,
-                    start_column,
-                    end_column,
-                    target,
+            for kind, line_map in (("process", process_line_map), ("command", command_line_map)):
+                self._body_click_targets.update(
+                    (process_offset + line_index, (kind, process_index))
+                    for line_index, process_index in line_map.items()
                 )
+            self._body_click_regions.extend(
+                (process_offset + line_index, start_column, end_column, target)
                 for line_index, start_column, end_column, target in action_regions
             )
             lines.append(process_panel)
@@ -5484,29 +5458,24 @@ class NVClientPool:
                 total_mem_used_mib += int("".join(filter(str.isdigit, used_str)) or 0)
                 total_mem_total_mib += int("".join(filter(str.isdigit, total_str)) or 0)
 
-        avg_util = total_util // gpu_count if gpu_count > 0 else 0
+        # A non-empty frame has at least one GPU row.
+        avg_util = total_util // gpu_count
 
+        mem_display, mem_percent = "N/A", None
         if total_mem_total_mib > 0:
+            mem_percent = total_mem_used_mib / total_mem_total_mib * 100
             if total_mem_total_mib >= 1024:
                 mem_display = f"{round(total_mem_used_mib/1024)}GB/{round(total_mem_total_mib/1024)}GB"
             else:
                 mem_display = f"{total_mem_used_mib}MB/{total_mem_total_mib}MB"
-        else:
-            mem_display = "N/A"
-
-        util_color = self._threshold_color(avg_util, 50, 80, "green")
 
         return {
             "gpu_count": gpu_count,
             "idle_count": idle_count,
             "avg_util": avg_util,
-            "util_color": util_color,
+            "util_color": self._threshold_color(avg_util, 50, 80, "green"),
             "mem_display": mem_display,
-            "mem_percent": (
-                total_mem_used_mib / total_mem_total_mib * 100
-                if total_mem_total_mib > 0
-                else None
-            ),
+            "mem_percent": mem_percent,
             **system,
         }
 
@@ -5614,20 +5583,12 @@ class NVClientPool:
             cpu_part = ""
 
         # Memory: used/total with swap in brackets
+        mem_sys_part = ""
         if mem_total_gb > 0:
+            mem_sys_part = colored("Mem ", "dark_grey") + f"{mem_used_gb:.0f}/{mem_total_gb:.0f}G"
             if swap_total_gb > 0:
-                mem_sys_part = (
-                    colored("Mem ", "dark_grey")
-                    + f"{mem_used_gb:.0f}/{mem_total_gb:.0f}G"
-                    + f"(Swap {swap_used_gb:.1f}/{swap_total_gb:.0f}G)"
-                )
-            else:
-                mem_sys_part = (
-                    colored("Mem ", "dark_grey")
-                    + f"{mem_used_gb:.0f}/{mem_total_gb:.0f}G"
-                )
-        else:
-            mem_sys_part = ""
+                mem_sys_part += f"(Swap {swap_used_gb:.1f}/{swap_total_gb:.0f}G)"
+        sys_parts = [part for part in (cpu_part, mem_sys_part) if part]
 
         sep = colored(" · ", "dark_grey")
 
@@ -5635,7 +5596,6 @@ class NVClientPool:
         if no_gpu:
             source = summary_data.get("data_source") or "unknown"
             label = "Unsupported" if source == "unsupported" else "No GPU"
-            sys_parts = [p for p in [cpu_part, mem_sys_part] if p]
             pieces = [colored(label, "dark_grey"), colored(f"src:{source}", "dark_grey")]
             return sep.join(pieces + sys_parts)
 
@@ -5667,7 +5627,6 @@ class NVClientPool:
 
         # Build the summary string
         parts = [sep.join([gpu_part, idle_part, util_part, mem_part])]
-        sys_parts = [p for p in [cpu_part, mem_sys_part] if p]
         if sys_parts:
             parts.append(sep.join(sys_parts))
 
@@ -5889,10 +5848,7 @@ class NVClientPool:
         # The rule under the chrome is decoration; a very short window
         # spends the row on data instead.
         if terminal_height >= 12:
-            if self.compact:
-                separator_width = min(80, terminal_width)
-            else:
-                separator_width = max(20, terminal_width)
+            separator_width = min(80, terminal_width) if self.compact else max(20, terminal_width)
             output_lines.append(colored("─" * separator_width, "dark_grey"))
 
         if self.tui_help_visible:
@@ -5981,7 +5937,7 @@ class NVClientPool:
             if system_info.get("error"):
                 summary_data = {
                     "status": "error",
-                    "message": system_info.get("error", "Error"),
+                    "message": system_info["error"],
                     "error_type": system_info.get("error_type"),
                 }
             elif idx not in raw_stats_by_client or system_info.get("loading") or (last_update_time is None and stats.empty):
@@ -5990,10 +5946,7 @@ class NVClientPool:
                 summary_data = self._get_server_summary_data(stats, system_info)
 
             # Format the header line (index padded for consistent width)
-            if toggle_disabled:
-                expand_icon = "!"
-            else:
-                expand_icon = "▾" if is_expanded else "▸"
+            expand_icon = "!" if toggle_disabled else ("▾" if is_expanded else "▸")
             selector = "❯" if is_selected else " "
             dot, _dot_color = self._server_health_dot(summary_data)
             header_plain = (
@@ -6049,11 +6002,7 @@ class NVClientPool:
             toggle_disabled = idx in self._toggle_disabled_servers
             # The icon reports what the user chose, nothing else: the
             # layout no longer collapses servers on its own.
-            expand_icon = (
-                "!"
-                if toggle_disabled
-                else ("▾" if is_expanded else "▸")
-            )
+            expand_icon = "!" if toggle_disabled else ("▾" if is_expanded else "▸")
             selector = "❯" if is_selected else " "
             dot, dot_color = self._server_health_dot(summary_data)
             summary = self._format_server_summary(
@@ -6148,7 +6097,7 @@ class NVClientPool:
         # much - a silently clipped table is what makes a card look like
         # it vanished. Trimming always starts from the untouched section
         # so the dropped-line count stays honest across both passes.
-        natural_sections = [(idx, list(lines)) for idx, lines in sections]
+        natural_sections = list(sections)
         # Markers sit inside the panel frame, so they fit its content width.
         marker_width = max(10, terminal_width)
 
@@ -6181,11 +6130,9 @@ class NVClientPool:
         for position in range(len(sections)):
             fit_section(position, region_height)
 
-        selected_pos = 0
-        for position, (idx, _lines) in enumerate(sections):
-            if idx == self.selected_server:
-                selected_pos = position
-                break
+        selected_pos = next(
+            (pos for pos, (idx, _lines) in enumerate(sections) if idx == self.selected_server), 0
+        )
         view_start, view_end = self._nodes_viewport(
             [len(lines) for _idx, lines in sections],
             region_height,
@@ -6299,12 +6246,7 @@ class NVClientPool:
     def _current_view_settings(self):
         """Snapshot the layout state persisted between runs."""
         return {
-            "mode": (
-                "unified"
-                if self.display_mode
-                == self.DISPLAY_MODE_UNIFIED
-                else "nodes"
-            ),
+            "mode": "unified" if self.display_mode == self.DISPLAY_MODE_UNIFIED else "nodes",
             "detailed": bool(self.unified_detailed),
             "sort": self._get_unified_sort_mode(),
             "filter": self._get_unified_filter_mode(),
@@ -7400,10 +7342,7 @@ class NVClientPool:
         """Print GPU stats once and exit (no TUI loop)"""
         current_time = time.strftime("%Y-%m-%d %H:%M:%S")
         terminal_width = _terminal_size().columns
-        if self.compact:
-            separator_width = min(80, terminal_width)
-        else:
-            separator_width = max(20, terminal_width)
+        separator_width = min(80, terminal_width) if self.compact else max(20, terminal_width)
 
         # Get stats
         stats_list, raw_stats_by_client = self.get_client_gpus_info(return_raw=True)
