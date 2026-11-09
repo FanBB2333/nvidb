@@ -794,12 +794,8 @@ def get_lanes(conn: sqlite3.Connection, node: Optional[str] = None) -> List[Lane
     Sorted in Python rather than SQL because the GPU part of a lane name is
     numeric: "box:10" belongs after "box:2", not before it.
     """
-    if node:
-        rows = conn.execute(
-            "SELECT * FROM lanes WHERE node = ?", (node,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM lanes").fetchall()
+    where, params = ("WHERE node = ?", (node,)) if node else ("", ())
+    rows = conn.execute(f"SELECT * FROM lanes {where}", params)
     lanes = [Lane.from_row(row) for row in rows]
     positions = {
         row["name"]: index
@@ -935,12 +931,10 @@ def insert_job(conn: sqlite3.Connection, **fields) -> int:
 def update_job(conn: sqlite3.Connection, job_id: int, **fields) -> None:
     if not fields:
         return
-    if "gpu_ids" in fields and isinstance(fields["gpu_ids"], (list, tuple)):
+    if isinstance(fields.get("gpu_ids"), (list, tuple)):
         fields["gpu_ids"] = ",".join(str(x) for x in fields["gpu_ids"])
-    if "gpu_constraint" in fields and isinstance(fields["gpu_constraint"], (list, tuple)):
-        fields["gpu_constraint"] = ",".join(str(x) for x in fields["gpu_constraint"]) or None
-    for key in ("depends_on", "depends_any"):
-        if key in fields and isinstance(fields[key], (list, tuple)):
+    for key in ("gpu_constraint", "depends_on", "depends_any"):
+        if isinstance(fields.get(key), (list, tuple)):
             fields[key] = ",".join(str(x) for x in fields[key]) or None
     # Callers pass decoded values; a plain string is a result, not JSON text.
     if fields.get("result") is not None:
@@ -1053,12 +1047,8 @@ def add_orphan(
 def list_orphans(
     conn: sqlite3.Connection, node: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    if node:
-        rows = conn.execute(
-            "SELECT * FROM orphans WHERE node = ? ORDER BY id", (node,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM orphans ORDER BY id").fetchall()
+    where, params = ("WHERE node = ?", (node,)) if node else ("", ())
+    rows = conn.execute(f"SELECT * FROM orphans {where} ORDER BY id", params)
     return [dict(row) for row in rows]
 
 
