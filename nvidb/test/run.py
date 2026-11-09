@@ -3,6 +3,7 @@ import getpass
 import logging
 import argparse
 import shutil
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 from paramiko import SSHConfig
@@ -32,21 +33,18 @@ def _basic_flag(cfg: dict, key: str) -> bool:
     return isinstance(basic, dict) and bool(basic.get(key, False))
 
 
-def _port_or_default(value) -> int:
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return 22
-
-
 def _is_specific_ssh_host(name: str) -> bool:
-    if not name:
-        return False
-    if name.startswith("!"):
-        return False
-    if any(ch in name for ch in ["*", "?"]):
-        return False
-    return True
+    return bool(name) and not name.startswith("!") and "*" not in name and "?" not in name
+
+
+def _server_entry(hostname, port, username, nickname, auth, identityfile=None, proxyjump=None) -> dict:
+    """A new config.yml server entry; unset optional keys are left out."""
+    entry = {"hostname": hostname, "port": port, "username": username, "nickname": nickname, "auth": auth}
+    if identityfile:
+        entry["identityfile"] = identityfile
+    if proxyjump:
+        entry["proxyjump"] = proxyjump
+    return entry
 
 
 def _format_import_candidate(candidate: dict) -> str:
@@ -72,35 +70,20 @@ def _prompt_import_selection(candidates):
     cursor_pos = 0
     
     def draw_menu():
-        # Clear screen area and draw menu
-        lines = []
-        lines.append("Select servers to import (use arrow keys to navigate, space to toggle):")
-        lines.append("")
-        
+        lines = ["Select servers to import (use arrow keys to navigate, space to toggle):", ""]
         for idx, candidate in enumerate(candidates):
             mark = "[x]" if selected[idx] else "[ ]"
-            label = _format_import_candidate(candidate)
-            line = f"  {mark} {idx + 1}. {label}"
-            
-            if idx == cursor_pos:
-                lines.append(term.reverse(line))
-            else:
-                lines.append(line)
-        
-        lines.append("")
-        lines.append("Space: toggle | a: all | n: none | i: invert | s/Enter: save | q: cancel")
-        
-        # Move cursor up to redraw
-        total_lines = len(lines)
-        print(term.move_up(total_lines) + term.clear_eos, end='')
-        for line in lines:
-            print(line)
-        
-    # Print initial empty lines to reserve space
-    total_lines = len(candidates) + 4
-    for _ in range(total_lines):
-        print()
-    
+            line = f"  {mark} {idx + 1}. {_format_import_candidate(candidate)}"
+            lines.append(term.reverse(line) if idx == cursor_pos else line)
+        lines += ["", "Space: toggle | a: all | n: none | i: invert | s/Enter: save | q: cancel"]
+
+        # Move the cursor back up and redraw the menu in place.
+        print(term.move_up(len(lines)) + term.clear_eos, end='')
+        print("\n".join(lines))
+
+    # Reserve the menu's lines (two header and two footer rows) before the first draw.
+    print("\n" * (len(candidates) + 4), end='')
+
     try:
         with term.cbreak(), term.hidden_cursor():
             draw_menu()
@@ -151,25 +134,18 @@ def import_ssh_config(ssh_config_path=None, config_path=None):
     candidates = []
     for alias in hostnames:
         data = ssh_config.lookup(alias)
-        hostname = data["hostname"]
-        port = _port_or_default(data.get("port", 22))
-        username = data.get("user") or getpass.getuser()
-        # paramiko keeps every IdentityFile as a list; the first one wins.
-        identityfile = (data.get("identityfile") or [None])[0]
         proxyjump = data.get("proxyjump")
-
-        candidate = {
-            "hostname": hostname,
-            "port": port,
-            "username": username,
-            "nickname": alias,
-            "auth": "auto",
-        }
-        if identityfile:
-            candidate["identityfile"] = identityfile
-        if proxyjump and str(proxyjump).strip().lower() != "none":
-            candidate["proxyjump"] = proxyjump
-        candidates.append(candidate)
+        candidates.append(_server_entry(
+            data["hostname"],
+            config.port_or_default(data.get("port", 22)),
+            data.get("user") or getpass.getuser(),
+            alias,
+            "auto",
+            # paramiko keeps every IdentityFile as a list; the first one wins.
+            identityfile=(data.get("identityfile") or [None])[0],
+            # `ProxyJump none` means a direct connection.
+            proxyjump=None if str(proxyjump).strip().lower() == "none" else proxyjump,
+        ))
 
     selection = _prompt_import_selection(candidates)
     if selection is None:
@@ -186,15 +162,13 @@ def import_ssh_config(ssh_config_path=None, config_path=None):
         print("\nImport cancelled.")
         return
 
-    config_path = Path(config_path).expanduser()
     cfg = _read_config_file(config_path)
 
     servers = cfg.get("servers") or []
-    existing_keys = set()
-    for server in servers:
-        normalized = ServerListInfo._normalize_server_dict(server)
-        port = _port_or_default(normalized.get("port", 22))
-        existing_keys.add((normalized.get("host"), port, normalized.get("username")))
+    existing_keys = {
+        (server.get("host"), config.port_or_default(server.get("port", 22)), server.get("username"))
+        for server in map(ServerListInfo._normalize_server_dict, servers)
+    }
 
     added = 0
     skipped = 0
@@ -253,25 +227,17 @@ def interactive_add_server(config_path=None):
     
     # Nickname (optional, has default)
     default_desc = f"{username}@{host}:{port}"
-    nickname = input(f"Nickname [{default_desc}]: ").strip()
-    if not nickname:
-        nickname = default_desc
+    nickname = input(f"Nickname [{default_desc}]: ").strip() or default_desc
     
     # Auth method
     print("\nAuthentication method:")
     print("  1. auto (try key first, then password)")
     print("  2. key (SSH key only)")
     print("  3. password (password only)")
+    auth_choices = {"": "auto", "1": "auto", "2": "key", "3": "password"}
     while True:
-        auth_choice = input("Choose auth method [1]: ").strip()
-        if not auth_choice or auth_choice == '1':
-            auth = 'auto'
-            break
-        elif auth_choice == '2':
-            auth = 'key'
-            break
-        elif auth_choice == '3':
-            auth = 'password'
+        auth = auth_choices.get(input("Choose auth method [1]: ").strip())
+        if auth:
             break
         print("  ⚠ Please enter 1, 2, or 3.")
 
@@ -279,10 +245,7 @@ def interactive_add_server(config_path=None):
     if auth in ("auto", "key"):
         identityfile = input("IdentityFile (SSH private key path, optional): ").strip() or None
 
-    proxyjump_input = input(
-        "ProxyJump (SSH host or comma-separated chain, optional): "
-    ).strip()
-    proxyjump = proxyjump_input or None
+    proxyjump = input("ProxyJump (SSH host or comma-separated chain, optional): ").strip() or None
 
     # Display summary
     print("\n" + "-" * 50)
@@ -294,7 +257,7 @@ def interactive_add_server(config_path=None):
     print(f"  Nickname:    {nickname}")
     print(f"  Auth:        {auth}")
     if auth in ("auto", "key"):
-        print(f"  IdentityFile:{' (default)' if not identityfile else ' ' + identityfile}")
+        print(f"  IdentityFile: {identityfile or '(default)'}")
     print(f"  ProxyJump:  {proxyjump or '(not set)'}")
     print("  Password:    (not set)")
     print("-" * 50)
@@ -308,21 +271,9 @@ def interactive_add_server(config_path=None):
     config_path = Path(config_path).expanduser()
     cfg = _read_config_file(config_path)
 
-    server_dict = {
-        'hostname': host,
-        'port': port,
-        'username': username,
-        'nickname': nickname,
-        'auth': auth
-    }
-    if identityfile:
-        server_dict['identityfile'] = identityfile
-    if proxyjump:
-        server_dict['proxyjump'] = proxyjump
-
     # A config written with no servers may hold `servers:` (None).
     servers = cfg.get('servers') or []
-    servers.append(server_dict)
+    servers.append(_server_entry(host, port, username, nickname, auth, identityfile, proxyjump))
     cfg['servers'] = servers
     config.write_config(cfg, config_path)
 
@@ -374,19 +325,12 @@ def show_info(config_path=None):
     
     # Config file info
     print(f"Config File: {config_path}")
-    
-    if not Path(config_path).exists():
-        print("   Status: Not found")
-    else:
-        print("   Status: Exists")
+    print(f"   Status: {'Exists' if Path(config_path).exists() else 'Not found'}")
     
     # Database file info
     db_path = config.get_db_path()
     print(f"\nDatabase File: {db_path}")
-    if Path(db_path).exists():
-        print("   Status: Exists")
-    else:
-        print("   Status: Not created yet")
+    print(f"   Status: {'Exists' if Path(db_path).exists() else 'Not created yet'}")
     
     print("\n" + "-" * 50)
 
@@ -469,18 +413,13 @@ def interactive_clean(clean_all=False):
         print("  - All other files in the directory")
         
         confirm = input("\nAre you sure you want to delete ALL data? [y/N]: ").strip().lower()
-        if confirm in ['y', 'yes']:
-            confirm2 = input("Type 'DELETE' to confirm: ").strip()
-            if confirm2 == 'DELETE':
-                if Path(working_dir).exists():
-                    shutil.rmtree(working_dir)
-                    print(f"\nDeleted: {working_dir}")
-                else:
-                    print(f"\nDirectory does not exist: {working_dir}")
-            else:
-                print("\nOperation cancelled.")
-        else:
+        if confirm not in ['y', 'yes'] or input("Type 'DELETE' to confirm: ").strip() != 'DELETE':
             print("\nOperation cancelled.")
+        elif Path(working_dir).exists():
+            shutil.rmtree(working_dir)
+            print(f"\nDeleted: {working_dir}")
+        else:
+            print(f"\nDirectory does not exist: {working_dir}")
         return
     
     # Interactive clean menu
@@ -568,7 +507,6 @@ def _clean_database(db_path):
         return
     
     # Show database info
-    import sqlite3
     try:
         with contextlib.closing(sqlite3.connect(db_path)) as conn:
             session_count = conn.execute("SELECT COUNT(*) FROM log_sessions").fetchone()[0]
@@ -601,8 +539,6 @@ def _format_session_time(value):
 
 def list_log_sessions(db_path=None):
     """List all log sessions from the database."""
-    import sqlite3
-    
     db_path = Path(db_path or config.get_db_path())
     
     if not db_path.exists():
@@ -650,7 +586,6 @@ def list_log_sessions(db_path=None):
 
 def show_log_info(session_id=None, db_path=None):
     """Show statistics for a log session."""
-    import sqlite3
     from ..webdata import _parse_user_memory_compact
     
     db_path = Path(db_path or config.get_db_path())
@@ -692,13 +627,9 @@ def show_log_info(session_id=None, db_path=None):
         
             # Calculate duration
             try:
-                start_dt = datetime.fromisoformat(start_time)
-                if end_time:
-                    end_dt = datetime.fromisoformat(end_time)
-                else:
-                    end_dt = datetime.now()
-                duration = end_dt - start_dt
-                duration_str = str(duration).split('.')[0]  # Remove microseconds
+                end_dt = datetime.fromisoformat(end_time) if end_time else datetime.now()
+                # Drop the microseconds.
+                duration_str = str(end_dt - datetime.fromisoformat(start_time)).split('.')[0]
             except (TypeError, ValueError):
                 duration_str = "N/A"
         
@@ -746,8 +677,11 @@ def show_log_info(session_id=None, db_path=None):
                     user_time[key] = user_time.get(key, 0) + interval
                     user_max_memory[key] = max(user_max_memory.get(key, 0), mem_mb)
         
-            # Display top users by GPU time
-            if user_time:
+            # Both tallies share their keys, so one check covers them.
+            if not user_time:
+                print("\n  No user process data available.")
+            else:
+                # Display top users by GPU time
                 print("\n" + "-" * 60)
                 print("Top Users by GPU Time:")
                 print("-" * 60)
@@ -764,13 +698,12 @@ def show_log_info(session_id=None, db_path=None):
                     else:
                         time_str = f"{secs}s"
                     print(f"  {user:<30}  {time_str}")
-        
-            # Display top users by memory usage
-            if user_max_memory:
+
+                # Display top users by memory usage
                 print("\n" + "-" * 60)
                 print("Top Users by Max Memory Usage:")
                 print("-" * 60)
-            
+
                 sorted_by_mem = sorted(user_max_memory.items(), key=lambda x: x[1], reverse=True)[:10]
                 for user, mem_mb in sorted_by_mem:
                     if mem_mb >= 1024:
@@ -778,10 +711,7 @@ def show_log_info(session_id=None, db_path=None):
                     else:
                         mem_str = f"{mem_mb:.0f} MB"
                     print(f"  {user:<30}  {mem_str}")
-        
-            if not user_time and not user_max_memory:
-                print("\n  No user process data available.")
-        
+
             print("\n" + "-" * 60)
         
     except Exception as e:
@@ -861,20 +791,12 @@ def main():
         import_ssh_config(args.path)
     elif args.command == 'info':
         show_info()
-    elif args.command == 'log':
+    elif args.command == 'log' and args.log_command != 'web':
         db_path = args.db_path
         if args.log_command == 'ls':
             list_log_sessions(db_path=db_path)
         elif args.log_command == 'info':
             show_log_info(session_id=args.session_id, db_path=db_path)
-        elif args.log_command == 'web':
-            print("Deprecated: use `nvidb web` instead of `nvidb log web`.")
-            from ..dashboard import run_dash_app
-            run_dash_app(
-                db_path=db_path,
-                port=args.port,
-                include_remote=remote_requested,
-            )
         else:
             # Default: start logging
             run_sqlite_logger(
@@ -882,7 +804,10 @@ def main():
                 interval=args.interval,
                 db_path=db_path
             )
-    elif args.command == 'web':
+    elif args.command in ('web', 'log'):
+        # `nvidb web`, or its deprecated alias `nvidb log web`.
+        if args.command == 'log':
+            print("Deprecated: use `nvidb web` instead of `nvidb log web`.")
         from ..dashboard import run_dash_app
         run_dash_app(
             db_path=args.db_path,

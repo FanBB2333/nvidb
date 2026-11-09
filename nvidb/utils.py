@@ -7,16 +7,10 @@ def extract_numbers(s):
     return re.findall(r'\d+\.?\d*', s)
 
 def extract_value_and_unit(s: str) -> tuple[str, str]:
-    """从字符串中提取数值和单位，例如 '1024 KB/s' -> ('1024', 'KB/s')"""
-    if not s or s.strip() == 'N/A':
-        return ('0', '')
-
+    """从字符串中提取数值和单位，例如 '1024 KB/s' -> ('1024', 'KB/s')；空值或 'N/A' 得到 ('0', '')"""
     # 匹配数字(包括小数)和单位
-    match = re.match(r'(\d+\.?\d*)\s*(.*)$', s.strip())
-    if match:
-        value, unit = match.groups()
-        return (value, unit.strip())
-    return ('0', '')
+    match = re.match(r'(\d+\.?\d*)\s*(.*)$', (s or '').strip())
+    return (match[1], match[2].strip()) if match else ('0', '')
 
 def get_utilization_color(value_str: str) -> str:
     """根据利用率获取对应的颜色

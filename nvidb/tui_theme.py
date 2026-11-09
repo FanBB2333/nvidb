@@ -13,6 +13,7 @@ TUI colours through termcolor.
 """
 from __future__ import annotations
 
+import functools
 import sys
 import unicodedata
 from typing import Callable, List, Optional, Sequence, Tuple
@@ -43,16 +44,17 @@ BAR_FILL = "━"
 BAR_EMPTY = "─"
 
 
+@functools.cache  # frames re-measure the same few characters
+def _char_width(char: str) -> int:
+    """Columns of one character: none when combining, two when wide."""
+    if unicodedata.combining(char):
+        return 0
+    return 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
+
+
 def display_width(text: Optional[str]) -> int:
     """Return the terminal columns occupied by ``text``."""
-    if not text:
-        return 0
-    width = 0
-    for char in str(text):
-        if unicodedata.combining(char):
-            continue
-        width += 2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-    return width
+    return sum(map(_char_width, str(text))) if text else 0
 
 
 def fit_display(text: Optional[str], limit: int, *, ellipsis: str = "…") -> str:
@@ -67,9 +69,7 @@ def fit_display(text: Optional[str], limit: int, *, ellipsis: str = "…") -> st
     kept = []
     used = 0
     for char in text:
-        char_width = 0 if unicodedata.combining(char) else (
-            2 if unicodedata.east_asian_width(char) in ("W", "F") else 1
-        )
+        char_width = _char_width(char)
         if used + char_width > budget:
             break
         kept.append(char)
@@ -101,7 +101,7 @@ def wrap_display(text: Optional[str], width: int) -> List[str]:
             used = 0
             split_at = 0
             for index, char in enumerate(remaining):
-                char_width = display_width(char)
+                char_width = _char_width(char)
                 if used + char_width > width:
                     break
                 used += char_width
