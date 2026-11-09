@@ -329,11 +329,11 @@ def test_nodes_list_in_config_order_not_alphabetically(tmp_path):
 def test_a_node_config_never_mentioned_lists_last(tmp_path):
     conn = dbm.open_db(tmp_path / "queue.db")
     try:
-        dbm.upsert_node(conn, "adhoc-node", hostname="10.0.0.9")
-        dbm.upsert_node(conn, "zeta-node", hostname="10.0.0.1", sort_order=0)
+        dbm.upsert_node(conn, "adhoc-node", hostname="192.0.2.9")
+        dbm.upsert_node(conn, "zeta-node", hostname="192.0.2.1", sort_order=0)
         # An upsert that says nothing about position must not erase the one
         # the config sync stored.
-        dbm.upsert_node(conn, "zeta-node", hostname="10.0.0.2")
+        dbm.upsert_node(conn, "zeta-node", hostname="192.0.2.2")
         assert [node.name for node in dbm.get_nodes(conn)] == [
             "zeta-node",
             "adhoc-node",

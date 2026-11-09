@@ -231,7 +231,7 @@ def run(parser, tmp_path, monkeypatch):
     monkeypatch.setenv("NVIDB_QUEUE_DB", str(tmp_path / "queue.db"))
     monkeypatch.setattr(
         "nvidb.config.load_config",
-        lambda *a, **k: {"servers": [{"hostname": "10.0.0.1", "nickname": "lab1"}]},
+        lambda *a, **k: {"servers": [{"hostname": "192.0.2.1", "nickname": "lab1"}]},
     )
 
     def run(*argv):

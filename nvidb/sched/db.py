@@ -853,12 +853,12 @@ def lane_jobs(
     """
     states = list(states) if states else ["pending", "running"]
     placeholders = ", ".join("?" for _ in states)
-    rows = conn.execute(
+    return _select_jobs(
+        conn,
         f"SELECT * FROM jobs WHERE lane = ? AND state IN ({placeholders}) "
         "ORDER BY lane_seq IS NULL, lane_seq ASC, id ASC",
         (lane, *states),
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+    )
 
 
 def next_lane_seq(conn: sqlite3.Connection, lane: str) -> int:
@@ -959,6 +959,10 @@ def get_job(conn: sqlite3.Connection, job_id: int) -> Optional[Job]:
     return Job.from_row(row) if row else None
 
 
+def _select_jobs(conn: sqlite3.Connection, sql: str, params: Sequence = ()) -> List[Job]:
+    return [Job.from_row(row) for row in conn.execute(sql, params)]
+
+
 def list_jobs(
     conn: sqlite3.Connection,
     *,
@@ -982,15 +986,15 @@ def list_jobs(
     if limit:
         sql += " LIMIT ?"
         params.append(int(limit))
-    return [Job.from_row(row) for row in conn.execute(sql, params)]
+    return _select_jobs(conn, sql, params)
 
 
 def pending_jobs(conn: sqlite3.Connection) -> List[Job]:
     """Pending jobs in dispatch order: highest priority first, then FIFO."""
-    rows = conn.execute(
-        "SELECT * FROM jobs WHERE state = 'pending' ORDER BY priority DESC, id ASC"
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+    return _select_jobs(
+        conn,
+        "SELECT * FROM jobs WHERE state = 'pending' ORDER BY priority DESC, id ASC",
+    )
 
 
 def dependents_of(conn: sqlite3.Connection, job_id: int) -> List[Job]:
@@ -1007,19 +1011,19 @@ def dependents_of(conn: sqlite3.Connection, job_id: int) -> List[Job]:
 
 def _waiting_jobs(conn: sqlite3.Connection) -> List[Job]:
     """Unfinished jobs that wait on at least one other job."""
-    rows = conn.execute(
+    return _select_jobs(
+        conn,
         "SELECT * FROM jobs WHERE state IN ('pending', 'running') "
-        "AND (depends_on IS NOT NULL OR depends_any IS NOT NULL) ORDER BY id"
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+        "AND (depends_on IS NOT NULL OR depends_any IS NOT NULL) ORDER BY id",
+    )
 
 
 def held_jobs(conn: sqlite3.Connection) -> List[Job]:
-    rows = conn.execute(
+    return _select_jobs(
+        conn,
         "SELECT * FROM jobs WHERE state = 'pending' AND held_reason IS NOT NULL "
-        "ORDER BY id"
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+        "ORDER BY id",
+    )
 
 
 # --- orphaned processes ----------------------------------------------------
