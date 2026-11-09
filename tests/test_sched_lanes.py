@@ -77,8 +77,8 @@ def test_a_lane_name_round_trips():
 def test_a_node_named_with_a_port_still_parses():
     """A server with no nickname is called user@host:port, so the separator
     has to be the last colon rather than the first."""
-    name = make_lane_name("tester@10.0.0.1:22", [1])
-    assert parse_lane_name(name) == ("tester@10.0.0.1:22", [1])
+    name = make_lane_name("tester@192.0.2.1:22", [1])
+    assert parse_lane_name(name) == ("tester@192.0.2.1:22", [1])
 
 
 @pytest.mark.parametrize("bad", ["", "no-colon", "node:", "node:x"])

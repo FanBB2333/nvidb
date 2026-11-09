@@ -6684,6 +6684,13 @@ class NVClientPool:
             "expires_at": time.monotonic() + 8,
         }
 
+    def _cancel_process_signal(self, message, color):
+        """Disarm any pending signal and say why; always a visible change."""
+        self._pending_process_signal = None
+        self._set_process_action_notice(message, color)
+        self._request_ui_refresh()
+        return True
+
     def _request_process_signal(self, signal_name):
         """Arm a process signal, or send it when the same action is confirmed."""
         signal_name = str(signal_name).upper()
@@ -6693,40 +6700,27 @@ class NVClientPool:
             return False
         if self.unified_active_pane != "process":
             self.unified_active_pane = "process"
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                f"Process focus enabled; press {signal_name} again to arm",
-                "cyan",
+            return self._cancel_process_signal(
+                f"Process focus enabled; press {signal_name} again to arm", "cyan"
             )
-            self._request_ui_refresh()
-            return True
         context = self._selected_process_context()
         if context is None:
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "No selected process is available",
-                "yellow",
-            )
-            self._request_ui_refresh()
-            return True
+            return self._cancel_process_signal("No selected process is available", "yellow")
 
         process = context["process"]
         pid_text = str(process.get("pid", "")).strip()
         if not pid_text.isdigit() or int(pid_text) <= 1:
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                f"Refusing to signal invalid PID {pid_text or 'N/A'}",
-                "red",
+            return self._cancel_process_signal(
+                f"Refusing to signal invalid PID {pid_text or 'N/A'}", "red"
             )
-            self._request_ui_refresh()
-            return True
+        pid = int(pid_text)
 
         pending = self._pending_process_signal
         same_action = (
             pending
             and pending.get("expires_at", 0) > time.monotonic()
             and pending.get("signal") == signal_name
-            and pending.get("pid") == int(pid_text)
+            and pending.get("pid") == pid
             and pending.get("client_index") == context["client_index"]
         )
         if same_action:
@@ -6735,7 +6729,7 @@ class NVClientPool:
         self._process_action_notice = None
         self._pending_process_signal = {
             "signal": signal_name,
-            "pid": int(pid_text),
+            "pid": pid,
             "client_index": context["client_index"],
             "node": str(context["row"].get("Node", "N/A")),
             "command": self._process_command_identity(process),
@@ -6749,23 +6743,13 @@ class NVClientPool:
         if not pending:
             return False
         if pending.get("expires_at", 0) <= time.monotonic():
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "Signal confirmation expired",
-                "yellow",
-            )
-            self._request_ui_refresh()
-            return True
+            return self._cancel_process_signal("Signal confirmation expired", "yellow")
 
         context = self._selected_process_context()
         if context is None:
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "The selected process is no longer available",
-                "yellow",
+            return self._cancel_process_signal(
+                "The selected process is no longer available", "yellow"
             )
-            self._request_ui_refresh()
-            return True
 
         pid_text = str(context["process"].get("pid", "")).strip()
         if (
@@ -6774,64 +6758,45 @@ class NVClientPool:
             or context["client_index"] != pending.get("client_index")
             or self._process_command_identity(context["process"]) != pending.get("command")
         ):
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "Selection changed; signal cancelled",
-                "yellow",
-            )
-            self._request_ui_refresh()
-            return True
+            return self._cancel_process_signal("Selection changed; signal cancelled", "yellow")
 
-        signal_name = pending["signal"]
-        pid = pending["pid"]
         client = self.pool[pending["client_index"]]
-        marker = SIGNAL_STATUS_MARKER
-        command = _signal_command(signal_name, pid)
         self._pending_process_signal = None
         if self._node_workers:
             worker = self._signal_worker
             if worker is not None and worker.is_alive():
                 self._set_process_action_notice("A signal request is still in progress", "yellow")
             else:
-                self._set_process_action_notice(f"Sending SIG{signal_name} to PID {pid}…", "yellow")
+                self._set_process_action_notice(
+                    f"Sending SIG{pending['signal']} to PID {pending['pid']}…", "yellow"
+                )
                 self._signal_worker = threading.Thread(
-                    target=self._execute_confirmed_signal,
-                    args=(client, command, marker, pending), daemon=True,
+                    target=self._execute_confirmed_signal, args=(client, pending), daemon=True,
                 )
                 self._signal_worker.start()
             self._request_ui_refresh()
             return True
-        return self._execute_confirmed_signal(client, command, marker, pending)
+        return self._execute_confirmed_signal(client, pending)
 
-    def _execute_confirmed_signal(self, client, command, marker, pending):
+    def _execute_confirmed_signal(self, client, pending):
         """Run an already-confirmed action without blocking the UI input loop."""
-        signal_name = pending["signal"]
-        pid = pending["pid"]
+        signal_name, pid = pending["signal"], pending["pid"]
         try:
-            output = client.execute_command(command)
+            output = client.execute_command(_signal_command(signal_name, pid))
             output = "" if output is None else str(output)
-            if marker not in output:
+            if SIGNAL_STATUS_MARKER not in output:
                 raise RuntimeError("target did not return a signal status")
-            message, status_text = output.rsplit(marker, 1)
+            message, status_text = output.rsplit(SIGNAL_STATUS_MARKER, 1)
             status = int(status_text.strip().splitlines()[0])
             if status == 0:
                 self._set_process_action_notice(
-                    f"SIG{signal_name} sent to PID {pid} on {pending['node']}",
-                    "green",
+                    f"SIG{signal_name} sent to PID {pid} on {pending['node']}", "green"
                 )
             else:
-                error = " ".join(message.strip().split())
-                if not error:
-                    error = f"kill exited with status {status}"
-                self._set_process_action_notice(
-                    f"SIG{signal_name} failed for PID {pid}: {error}",
-                    "red",
-                )
+                error = " ".join(message.split()) or f"kill exited with status {status}"
+                self._set_process_action_notice(f"SIG{signal_name} failed for PID {pid}: {error}", "red")
         except Exception as error:
-            self._set_process_action_notice(
-                f"SIG{signal_name} failed for PID {pid}: {error}",
-                "red",
-            )
+            self._set_process_action_notice(f"SIG{signal_name} failed for PID {pid}: {error}", "red")
         self._request_ui_refresh()
         return True
 
@@ -7066,10 +7031,7 @@ class NVClientPool:
 
         if key_name == "KEY_ESCAPE" or key_text == "\x1b":
             if self._pending_process_signal:
-                self._pending_process_signal = None
-                self._set_process_action_notice("Signal cancelled", "yellow")
-                self._request_ui_refresh()
-                return True
+                return self._cancel_process_signal("Signal cancelled", "yellow")
             return self._clear_unified_process_filter()
 
         enter_pressed = (

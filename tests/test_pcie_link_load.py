@@ -148,7 +148,7 @@ def test_a_saturated_direction_is_red_and_a_quiet_one_is_not(monkeypatch):
     busy.update(
         {
             "Node": "lab3",
-            "Hostname": "100.64.0.43",
+            "Hostname": "198.51.100.43",
             "link": "4.0x4",
             "rx": "7.0GB/s",
             "tx": "20MB/s",
@@ -250,7 +250,7 @@ def test_the_detailed_card_names_the_link_and_scores_each_direction(monkeypatch)
     row.update(
         {
             "Node": "lab3",
-            "Hostname": "100.64.0.43",
+            "Hostname": "198.51.100.43",
             "link": "4.0x4",
             "rx": "7.0GB/s",
             "tx": "20MB/s",
@@ -283,7 +283,7 @@ def test_a_link_with_no_traffic_says_so_without_a_percentage(monkeypatch):
     row.update(
         {
             "Node": "lab3",
-            "Hostname": "100.64.0.43",
+            "Hostname": "198.51.100.43",
             "rx": "0",
             "tx": "0",
             f"{HIDDEN_COLUMN_PREFIX}rx_percent": 0.0,

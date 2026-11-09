@@ -130,11 +130,11 @@ def test_server_commands_accept_a_bare_servers_key(tmp_path, capsys, monkeypatch
     run.show_servers(config_path)
     assert "No servers configured yet." in capsys.readouterr().out
 
-    answers = iter(["10.0.0.1", "", "alice", "", "", "", "", "y"])
+    answers = iter(["192.0.2.1", "", "alice", "", "", "", "", "y"])
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     run.interactive_add_server(config_path)
 
-    assert [server["hostname"] for server in run.init(config_path).to_dict()] == ["10.0.0.1"]
+    assert [server["hostname"] for server in run.init(config_path).to_dict()] == ["192.0.2.1"]
 
 
 def test_remote_init_without_a_config_neither_fails_nor_creates_the_home(tmp_path):
