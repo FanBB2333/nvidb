@@ -3791,7 +3791,7 @@ class NVClientPool:
             shrink_order=(),
             highlight=False,
         ):
-            active = [dict(field) for field in fields]
+            active = list(fields)
             separator = "  "
 
             def minimum_total():
@@ -3884,23 +3884,16 @@ class NVClientPool:
         top_border = card_rule("╭", "╮")
         middle_border = card_rule("├", "┤")
         bottom_border = card_rule("╰", "╯")
+        side_l = colored(f"{border_vertical} ", "dark_grey")
+        side_r = colored(f" {border_vertical}", "dark_grey")
 
-        def card_line(content):
-            return (
-                colored(f"{border_vertical} ", "dark_grey")
-                + content
-                + colored(f" {border_vertical}", "dark_grey")
-            )
         lines = [top_border]
         for row_index, (_, row) in enumerate(table.iterrows()):
             capacity = self._unified_gpu_capacity(row)
             utilization = clean(row.get("util")).replace(" ", "")
             status, utilization_color = utilization_status(capacity["utilization"])
-            marker = (
-                "› "
-                if pane_focused and row_index == selected_row
-                else "  "
-            )
+            is_selected = pane_focused and row_index == selected_row
+            marker = "› " if is_selected else "  "
             # Node name first: the node is what users scan for before the GPU index.
             gpu_badge = (
                 f"{marker}{clean(row.get('Node'))} "
@@ -4018,7 +4011,7 @@ class NVClientPool:
                 identity_fields,
                 drop_order=("host",),
                 shrink_order=("model", "host", "gpu"),
-                highlight=(pane_focused and row_index == selected_row),
+                highlight=is_selected,
             )
             load_line = fit_fields(
                 load_fields,
@@ -4039,18 +4032,10 @@ class NVClientPool:
                 for offset in range(4):
                     row_line_map[len(lines) + offset] = row_index
             lines.extend(
-                [
-                    card_line(identity_line),
-                    card_line(load_line),
-                    card_line(memory_line),
-                    card_line(auxiliary_line),
-                    (
-                        bottom_border
-                        if row_index == len(table) - 1
-                        else middle_border
-                    ),
-                ]
+                side_l + content + side_r
+                for content in (identity_line, load_line, memory_line, auxiliary_line)
             )
+            lines.append(bottom_border if row_index == len(table) - 1 else middle_border)
         return "\n".join(lines)
 
     def _get_unified_node_status_lines(self, raw_stats_by_client, *, errors_only=False):
@@ -4063,10 +4048,9 @@ class NVClientPool:
             node, hostname = self._client_table_identity(idx)
             stats, system_info = raw_stats_by_client.get(idx, (pd.DataFrame(), {}))
             if system_info.get("error"):
-                message = system_info.get("error", "Error")
                 # A node that dropped off must not read like a node that simply
                 # has no NVIDIA GPU, so it keeps the red marker of a real error.
-                lines.append(colored(f"! {node} ({hostname}): {message}", "red"))
+                lines.append(colored(f"! {node} ({hostname}): {system_info['error']}", "red"))
             elif idx not in raw_stats_by_client or system_info.get("loading"):
                 if not errors_only and self.debug:
                     lines.append(f"- {node} ({hostname}): {self._node_monitor_text(system_info)}")
@@ -4339,12 +4323,9 @@ class NVClientPool:
             return ["Unified GPU table"] + (["Loading GPU data..."] if self.debug else [])
 
         source_table = self._build_unified_gpu_table(raw_stats_by_client)
-        if source_table.empty:
-            node_count = 0
-        else:
-            node_count = len(
-                source_table[["Node", "Hostname"]].drop_duplicates()
-            )
+        node_count = (
+            0 if source_table.empty else len(source_table[["Node", "Hostname"]].drop_duplicates())
+        )
         node_total = len(self._compute_node_indices(raw_stats_by_client))
         detailed = self.unified_detailed
         terminal_size = _terminal_size()
@@ -4443,14 +4424,8 @@ class NVClientPool:
         gpu_count_display = str(len(source_table))
         if filter_mode != "all":
             gpu_count_display = f"{len(filtered_table)}/{len(source_table)}"
-        gpu_pane_focused = (
-            self.unified_active_pane == "gpu"
-        )
-        focus_prefix = (
-            "Focus GPU/node"
-            if gpu_pane_focused
-            else "Focus process"
-        )
+        gpu_pane_focused = self.unified_active_pane == "gpu"
+        focus_prefix = "Focus GPU/node" if gpu_pane_focused else "Focus process"
         if detailed and terminal_width < 60:
             focus_prefix = "F:GPU" if gpu_pane_focused else "F:PROC"
             compact_page = page_status.removeprefix("Rows ")
@@ -4465,11 +4440,7 @@ class NVClientPool:
                 f"Nodes {node_count}/{node_total}{page_suffix}"
             )
         else:
-            title_with_focus = (
-                f"{focus_prefix} · {title}"
-                if detailed
-                else title
-            )
+            title_with_focus = f"{focus_prefix} · {title}" if detailed else title
             title_line = (
                 f"{title_with_focus} · GPUs {gpu_count_display} · "
                 f"Nodes with GPU {node_count}/{node_total}{page_suffix}"
@@ -4550,25 +4521,13 @@ class NVClientPool:
                 command_line_map=command_line_map,
                 action_regions=action_regions,
             )
-            self._body_click_targets.update(
-                {
-                    process_offset + line_index: ("process", process_index)
-                    for line_index, process_index in process_line_map.items()
-                }
-            )
-            self._body_click_targets.update(
-                {
-                    process_offset + line_index: ("command", process_index)
-                    for line_index, process_index in command_line_map.items()
-                }
-            )
-            self._body_click_regions.extend(
-                (
-                    process_offset + line_index,
-                    start_column,
-                    end_column,
-                    target,
+            for kind, line_map in (("process", process_line_map), ("command", command_line_map)):
+                self._body_click_targets.update(
+                    (process_offset + line_index, (kind, process_index))
+                    for line_index, process_index in line_map.items()
                 )
+            self._body_click_regions.extend(
+                (process_offset + line_index, start_column, end_column, target)
                 for line_index, start_column, end_column, target in action_regions
             )
             lines.append(process_panel)
@@ -4630,7 +4589,8 @@ class NVClientPool:
                 ("Cancel", "key", "\x1b", "cyan"),
             ]
         if unified:
-            process_focused = self._process_panel_visible() and self.unified_active_pane == "process"
+            panel_visible = self._process_panel_visible()
+            process_focused = panel_visible and self.unified_active_pane == "process"
             if self.unified_process_filter_editing:
                 controls += [
                     ("Apply search", "key", "\n", "cyan"),
@@ -4645,7 +4605,7 @@ class NVClientPool:
             controls += [
                 (f"Filter:{self.UNIFIED_FILTER_LABELS[self._get_unified_filter_mode()]} ▾", "menu", "filter", "cyan"),
                 (f"Sort:{self._get_unified_sort_mode()} ▾", "menu", "sort", "cyan"),
-                ("Hide processes" if self._process_panel_visible() else "Processes", "key", "p", "cyan"),
+                ("Hide processes" if panel_visible else "Processes", "key", "p", "cyan"),
                 ("Single-line" if self.unified_detailed else "Detailed", "key", "d", "cyan"),
                 ("Find process /", "key", "/", "cyan"),
                 ("History " + ("on" if self.unified_show_trends else "off"), "key", "t", "cyan"),
@@ -4654,7 +4614,7 @@ class NVClientPool:
                 ("Previous GPUs", "gpu_page", -1, "cyan"),
                 ("Next GPUs", "gpu_page", 1, "cyan"),
             ]
-            if self._process_panel_visible():
+            if panel_visible:
                 if not process_focused:
                     controls.append(("Sort processes ▾", "menu", "process_sort", "cyan"))
                 controls += [
@@ -5005,11 +4965,10 @@ class NVClientPool:
             must_keep_names = ("GPU", "util", "mem_util")
         must_keep = [column for column in must_keep_names if column in all_columns]
 
-        min_widths_for_cols = {}
-        for col in all_columns:
-            min_width = min_widths.get(col, 12)
-            label = column_labels.get(col, col)
-            min_widths_for_cols[col] = max(min_width, display_width(str(label)))
+        min_widths_for_cols = {
+            col: max(min_widths.get(col, 12), display_width(str(column_labels.get(col, col))))
+            for col in all_columns
+        }
 
         def min_table_width(cols) -> int:
             if not cols:
@@ -5033,27 +4992,20 @@ class NVClientPool:
 
         df_display = df[selected_columns]
 
-        # Compute content width for each column
-        content_widths = {}
-        for col in selected_columns:
-            max_len = display_width(str(col))
-            for value in df_display[col]:
-                value_len = display_width(str(value))
-                if value_len > max_len:
-                    max_len = value_len
-            content_widths[col] = max_len
-
-        desired_widths = {}
-        min_widths_selected = {}
-        for col in selected_columns:
-            min_width = min_widths_for_cols.get(col, 12)
-            min_widths_selected[col] = min_width
-            desired_widths[col] = max(min_width, content_widths.get(col, min_width))
+        min_widths_selected = {col: min_widths_for_cols[col] for col in selected_columns}
+        # Wide enough for the column key and every value, never below the minimum.
+        desired_widths = {
+            col: max(
+                min_widths_selected[col],
+                display_width(str(col)),
+                *(display_width(str(value)) for value in df_display[col]),
+            )
+            for col in selected_columns
+        }
 
         total_separator_width = separator_width * (len(selected_columns) - 1)
-        available_width = max_content_width - total_separator_width  # available for column contents
-        if available_width < 1:
-            available_width = 1
+        # Available for column contents.
+        available_width = max(1, max_content_width - total_separator_width)
 
         min_total = sum(min_widths_selected.values())
         desired_total = sum(desired_widths.values())
@@ -5178,7 +5130,7 @@ class NVClientPool:
             if name not in df.columns:
                 return None
             try:
-                value = float(df.iloc[row_index][name])
+                value = float(df[name].iat[row_index])
             except (TypeError, ValueError):
                 return None
             # A GPU with an unknown link shares a float64 column with ones
@@ -5231,7 +5183,7 @@ class NVClientPool:
         header_styled_parts = []
         header_column = 2
         for col in selected_columns:
-            width = column_widths.get(col, 12)
+            width = column_widths[col]
             col_name = truncate_text(str(column_labels.get(col, col)), width)
             cell = align_text(col_name, width)
             header_parts.append(cell)
@@ -5256,7 +5208,7 @@ class NVClientPool:
             row_util = str(row.get("util", "0"))
             row_util_color = get_utilization_color(row_util)
             for col in selected_columns:
-                width = column_widths.get(col, 12)
+                width = column_widths[col]
                 raw_value = row.get(col, "")
                 value = truncate_text(
                     raw_value,
@@ -5396,29 +5348,24 @@ class NVClientPool:
                 total_mem_used_mib += int("".join(filter(str.isdigit, used_str)) or 0)
                 total_mem_total_mib += int("".join(filter(str.isdigit, total_str)) or 0)
 
-        avg_util = total_util // gpu_count if gpu_count > 0 else 0
+        # A non-empty frame has at least one GPU row.
+        avg_util = total_util // gpu_count
 
+        mem_display, mem_percent = "N/A", None
         if total_mem_total_mib > 0:
+            mem_percent = total_mem_used_mib / total_mem_total_mib * 100
             if total_mem_total_mib >= 1024:
                 mem_display = f"{round(total_mem_used_mib/1024)}GB/{round(total_mem_total_mib/1024)}GB"
             else:
                 mem_display = f"{total_mem_used_mib}MB/{total_mem_total_mib}MB"
-        else:
-            mem_display = "N/A"
-
-        util_color = self._threshold_color(avg_util, 50, 80, "green")
 
         return {
             "gpu_count": gpu_count,
             "idle_count": idle_count,
             "avg_util": avg_util,
-            "util_color": util_color,
+            "util_color": self._threshold_color(avg_util, 50, 80, "green"),
             "mem_display": mem_display,
-            "mem_percent": (
-                total_mem_used_mib / total_mem_total_mib * 100
-                if total_mem_total_mib > 0
-                else None
-            ),
+            "mem_percent": mem_percent,
             **system,
         }
 
@@ -5526,20 +5473,12 @@ class NVClientPool:
             cpu_part = ""
 
         # Memory: used/total with swap in brackets
+        mem_sys_part = ""
         if mem_total_gb > 0:
+            mem_sys_part = colored("Mem ", "dark_grey") + f"{mem_used_gb:.0f}/{mem_total_gb:.0f}G"
             if swap_total_gb > 0:
-                mem_sys_part = (
-                    colored("Mem ", "dark_grey")
-                    + f"{mem_used_gb:.0f}/{mem_total_gb:.0f}G"
-                    + f"(Swap {swap_used_gb:.1f}/{swap_total_gb:.0f}G)"
-                )
-            else:
-                mem_sys_part = (
-                    colored("Mem ", "dark_grey")
-                    + f"{mem_used_gb:.0f}/{mem_total_gb:.0f}G"
-                )
-        else:
-            mem_sys_part = ""
+                mem_sys_part += f"(Swap {swap_used_gb:.1f}/{swap_total_gb:.0f}G)"
+        sys_parts = [part for part in (cpu_part, mem_sys_part) if part]
 
         sep = colored(" · ", "dark_grey")
 
@@ -5547,7 +5486,6 @@ class NVClientPool:
         if no_gpu:
             source = summary_data.get("data_source") or "unknown"
             label = "Unsupported" if source == "unsupported" else "No GPU"
-            sys_parts = [p for p in [cpu_part, mem_sys_part] if p]
             pieces = [colored(label, "dark_grey"), colored(f"src:{source}", "dark_grey")]
             return sep.join(pieces + sys_parts)
 
@@ -5579,7 +5517,6 @@ class NVClientPool:
 
         # Build the summary string
         parts = [sep.join([gpu_part, idle_part, util_part, mem_part])]
-        sys_parts = [p for p in [cpu_part, mem_sys_part] if p]
         if sys_parts:
             parts.append(sep.join(sys_parts))
 
@@ -5801,10 +5738,7 @@ class NVClientPool:
         # The rule under the chrome is decoration; a very short window
         # spends the row on data instead.
         if terminal_height >= 12:
-            if self.compact:
-                separator_width = min(80, terminal_width)
-            else:
-                separator_width = max(20, terminal_width)
+            separator_width = min(80, terminal_width) if self.compact else max(20, terminal_width)
             output_lines.append(colored("─" * separator_width, "dark_grey"))
 
         if self.tui_help_visible:
@@ -5893,7 +5827,7 @@ class NVClientPool:
             if system_info.get("error"):
                 summary_data = {
                     "status": "error",
-                    "message": system_info.get("error", "Error"),
+                    "message": system_info["error"],
                     "error_type": system_info.get("error_type"),
                 }
             elif idx not in raw_stats_by_client or system_info.get("loading") or (last_update_time is None and stats.empty):
@@ -5902,10 +5836,7 @@ class NVClientPool:
                 summary_data = self._get_server_summary_data(stats, system_info)
 
             # Format the header line (index padded for consistent width)
-            if toggle_disabled:
-                expand_icon = "!"
-            else:
-                expand_icon = "▾" if is_expanded else "▸"
+            expand_icon = "!" if toggle_disabled else ("▾" if is_expanded else "▸")
             selector = "❯" if is_selected else " "
             dot, _dot_color = self._server_health_dot(summary_data)
             header_plain = (
@@ -5961,11 +5892,7 @@ class NVClientPool:
             toggle_disabled = idx in self._toggle_disabled_servers
             # The icon reports what the user chose, nothing else: the
             # layout no longer collapses servers on its own.
-            expand_icon = (
-                "!"
-                if toggle_disabled
-                else ("▾" if is_expanded else "▸")
-            )
+            expand_icon = "!" if toggle_disabled else ("▾" if is_expanded else "▸")
             selector = "❯" if is_selected else " "
             dot, dot_color = self._server_health_dot(summary_data)
             summary = self._format_server_summary(
@@ -6060,7 +5987,7 @@ class NVClientPool:
         # much - a silently clipped table is what makes a card look like
         # it vanished. Trimming always starts from the untouched section
         # so the dropped-line count stays honest across both passes.
-        natural_sections = [(idx, list(lines)) for idx, lines in sections]
+        natural_sections = list(sections)
         # Markers sit inside the panel frame, so they fit its content width.
         marker_width = max(10, terminal_width)
 
@@ -6093,11 +6020,9 @@ class NVClientPool:
         for position in range(len(sections)):
             fit_section(position, region_height)
 
-        selected_pos = 0
-        for position, (idx, _lines) in enumerate(sections):
-            if idx == self.selected_server:
-                selected_pos = position
-                break
+        selected_pos = next(
+            (pos for pos, (idx, _lines) in enumerate(sections) if idx == self.selected_server), 0
+        )
         view_start, view_end = self._nodes_viewport(
             [len(lines) for _idx, lines in sections],
             region_height,
@@ -6211,12 +6136,7 @@ class NVClientPool:
     def _current_view_settings(self):
         """Snapshot the layout state persisted between runs."""
         return {
-            "mode": (
-                "unified"
-                if self.display_mode
-                == self.DISPLAY_MODE_UNIFIED
-                else "nodes"
-            ),
+            "mode": "unified" if self.display_mode == self.DISPLAY_MODE_UNIFIED else "nodes",
             "detailed": bool(self.unified_detailed),
             "sort": self._get_unified_sort_mode(),
             "filter": self._get_unified_filter_mode(),
@@ -6264,12 +6184,14 @@ class NVClientPool:
         self._pending_process_signal = None
         self._apply_view_change()
 
+    @staticmethod
+    def _next_mode(modes, current):
+        return modes[(modes.index(current) + 1) % len(modes)]
+
     def _cycle_unified_sort_mode(self):
-        current_mode = self._get_unified_sort_mode()
-        next_index = (
-            self.UNIFIED_SORT_MODES.index(current_mode) + 1
-        ) % len(self.UNIFIED_SORT_MODES)
-        self._set_unified_sort_mode(self.UNIFIED_SORT_MODES[next_index])
+        self._set_unified_sort_mode(
+            self._next_mode(self.UNIFIED_SORT_MODES, self._get_unified_sort_mode())
+        )
 
     def _set_unified_sort_mode(self, mode):
         self.unified_sort_mode = mode
@@ -6279,11 +6201,9 @@ class NVClientPool:
         self._apply_view_change()
 
     def _cycle_unified_filter_mode(self):
-        current_mode = self._get_unified_filter_mode()
-        next_index = (
-            self.UNIFIED_FILTER_MODES.index(current_mode) + 1
-        ) % len(self.UNIFIED_FILTER_MODES)
-        self._set_unified_filter_mode(self.UNIFIED_FILTER_MODES[next_index])
+        self._set_unified_filter_mode(
+            self._next_mode(self.UNIFIED_FILTER_MODES, self._get_unified_filter_mode())
+        )
 
     def _set_unified_filter_mode(self, mode):
         self.unified_filter_mode = mode
@@ -6340,12 +6260,8 @@ class NVClientPool:
         return True
 
     def _cycle_unified_process_sort(self):
-        current = self._get_unified_process_sort_mode()
-        next_index = (
-            self.UNIFIED_PROCESS_SORT_MODES.index(current) + 1
-        ) % len(self.UNIFIED_PROCESS_SORT_MODES)
         return self._set_unified_process_sort(
-            self.UNIFIED_PROCESS_SORT_MODES[next_index]
+            self._next_mode(self.UNIFIED_PROCESS_SORT_MODES, self._get_unified_process_sort_mode())
         )
 
     def _adjust_unified_process_rows(self, delta):
@@ -6364,6 +6280,11 @@ class NVClientPool:
         self.unified_selected_process_pid = None
         self.unified_command_scroll = 0
         self._pending_process_signal = None
+
+    def _in_process_pane(self, action, *args, **kwargs):
+        """Enter the process pane, then act there; True if either changed."""
+        entered = self._enter_unified_process_pane()
+        return action(*args, **kwargs) or entered
 
     def _start_unified_process_filter(self):
         if self._unified_gpu_count == 0:
@@ -6574,6 +6495,13 @@ class NVClientPool:
             "expires_at": time.monotonic() + 8,
         }
 
+    def _cancel_process_signal(self, message, color):
+        """Disarm any pending signal and say why; always a visible change."""
+        self._pending_process_signal = None
+        self._set_process_action_notice(message, color)
+        self._request_ui_refresh()
+        return True
+
     def _request_process_signal(self, signal_name):
         """Arm a process signal, or send it when the same action is confirmed."""
         signal_name = str(signal_name).upper()
@@ -6583,40 +6511,27 @@ class NVClientPool:
             return False
         if self.unified_active_pane != "process":
             self.unified_active_pane = "process"
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                f"Process focus enabled; press {signal_name} again to arm",
-                "cyan",
+            return self._cancel_process_signal(
+                f"Process focus enabled; press {signal_name} again to arm", "cyan"
             )
-            self._request_ui_refresh()
-            return True
         context = self._selected_process_context()
         if context is None:
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "No selected process is available",
-                "yellow",
-            )
-            self._request_ui_refresh()
-            return True
+            return self._cancel_process_signal("No selected process is available", "yellow")
 
         process = context["process"]
         pid_text = str(process.get("pid", "")).strip()
         if not pid_text.isdigit() or int(pid_text) <= 1:
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                f"Refusing to signal invalid PID {pid_text or 'N/A'}",
-                "red",
+            return self._cancel_process_signal(
+                f"Refusing to signal invalid PID {pid_text or 'N/A'}", "red"
             )
-            self._request_ui_refresh()
-            return True
+        pid = int(pid_text)
 
         pending = self._pending_process_signal
         same_action = (
             pending
             and pending.get("expires_at", 0) > time.monotonic()
             and pending.get("signal") == signal_name
-            and pending.get("pid") == int(pid_text)
+            and pending.get("pid") == pid
             and pending.get("client_index") == context["client_index"]
         )
         if same_action:
@@ -6625,7 +6540,7 @@ class NVClientPool:
         self._process_action_notice = None
         self._pending_process_signal = {
             "signal": signal_name,
-            "pid": int(pid_text),
+            "pid": pid,
             "client_index": context["client_index"],
             "node": str(context["row"].get("Node", "N/A")),
             "command": self._process_command_identity(process),
@@ -6639,23 +6554,13 @@ class NVClientPool:
         if not pending:
             return False
         if pending.get("expires_at", 0) <= time.monotonic():
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "Signal confirmation expired",
-                "yellow",
-            )
-            self._request_ui_refresh()
-            return True
+            return self._cancel_process_signal("Signal confirmation expired", "yellow")
 
         context = self._selected_process_context()
         if context is None:
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "The selected process is no longer available",
-                "yellow",
+            return self._cancel_process_signal(
+                "The selected process is no longer available", "yellow"
             )
-            self._request_ui_refresh()
-            return True
 
         pid_text = str(context["process"].get("pid", "")).strip()
         if (
@@ -6664,64 +6569,45 @@ class NVClientPool:
             or context["client_index"] != pending.get("client_index")
             or self._process_command_identity(context["process"]) != pending.get("command")
         ):
-            self._pending_process_signal = None
-            self._set_process_action_notice(
-                "Selection changed; signal cancelled",
-                "yellow",
-            )
-            self._request_ui_refresh()
-            return True
+            return self._cancel_process_signal("Selection changed; signal cancelled", "yellow")
 
-        signal_name = pending["signal"]
-        pid = pending["pid"]
         client = self.pool[pending["client_index"]]
-        marker = SIGNAL_STATUS_MARKER
-        command = _signal_command(signal_name, pid)
         self._pending_process_signal = None
         if self._node_workers:
             worker = self._signal_worker
             if worker is not None and worker.is_alive():
                 self._set_process_action_notice("A signal request is still in progress", "yellow")
             else:
-                self._set_process_action_notice(f"Sending SIG{signal_name} to PID {pid}…", "yellow")
+                self._set_process_action_notice(
+                    f"Sending SIG{pending['signal']} to PID {pending['pid']}…", "yellow"
+                )
                 self._signal_worker = threading.Thread(
-                    target=self._execute_confirmed_signal,
-                    args=(client, command, marker, pending), daemon=True,
+                    target=self._execute_confirmed_signal, args=(client, pending), daemon=True,
                 )
                 self._signal_worker.start()
             self._request_ui_refresh()
             return True
-        return self._execute_confirmed_signal(client, command, marker, pending)
+        return self._execute_confirmed_signal(client, pending)
 
-    def _execute_confirmed_signal(self, client, command, marker, pending):
+    def _execute_confirmed_signal(self, client, pending):
         """Run an already-confirmed action without blocking the UI input loop."""
-        signal_name = pending["signal"]
-        pid = pending["pid"]
+        signal_name, pid = pending["signal"], pending["pid"]
         try:
-            output = client.execute_command(command)
+            output = client.execute_command(_signal_command(signal_name, pid))
             output = "" if output is None else str(output)
-            if marker not in output:
+            if SIGNAL_STATUS_MARKER not in output:
                 raise RuntimeError("target did not return a signal status")
-            message, status_text = output.rsplit(marker, 1)
+            message, status_text = output.rsplit(SIGNAL_STATUS_MARKER, 1)
             status = int(status_text.strip().splitlines()[0])
             if status == 0:
                 self._set_process_action_notice(
-                    f"SIG{signal_name} sent to PID {pid} on {pending['node']}",
-                    "green",
+                    f"SIG{signal_name} sent to PID {pid} on {pending['node']}", "green"
                 )
             else:
-                error = " ".join(message.strip().split())
-                if not error:
-                    error = f"kill exited with status {status}"
-                self._set_process_action_notice(
-                    f"SIG{signal_name} failed for PID {pid}: {error}",
-                    "red",
-                )
+                error = " ".join(message.split()) or f"kill exited with status {status}"
+                self._set_process_action_notice(f"SIG{signal_name} failed for PID {pid}: {error}", "red")
         except Exception as error:
-            self._set_process_action_notice(
-                f"SIG{signal_name} failed for PID {pid}: {error}",
-                "red",
-            )
+            self._set_process_action_notice(f"SIG{signal_name} failed for PID {pid}: {error}", "red")
         self._request_ui_refresh()
         return True
 
@@ -6956,10 +6842,7 @@ class NVClientPool:
 
         if key_name == "KEY_ESCAPE" or key_text == "\x1b":
             if self._pending_process_signal:
-                self._pending_process_signal = None
-                self._set_process_action_notice("Signal cancelled", "yellow")
-                self._request_ui_refresh()
-                return True
+                return self._cancel_process_signal("Signal cancelled", "yellow")
             return self._clear_unified_process_filter()
 
         enter_pressed = (
@@ -6997,21 +6880,17 @@ class NVClientPool:
             if key_text == "/":
                 return self._start_unified_process_filter()
             if key_text == "O":
-                entered = self._enter_unified_process_pane()
-                changed = self._set_unified_process_sort(
+                return self._in_process_pane(
+                    self._set_unified_process_sort,
                     self._get_unified_process_sort_mode(),
                     toggle=True,
                 )
-                return changed or entered
             if key_lower == "o" or key_name == "KEY_F6":
-                entered = self._enter_unified_process_pane()
-                return self._cycle_unified_process_sort() or entered
+                return self._in_process_pane(self._cycle_unified_process_sort)
             if key_text in {"+", "="}:
-                entered = self._enter_unified_process_pane()
-                return self._adjust_unified_process_rows(1) or entered
+                return self._in_process_pane(self._adjust_unified_process_rows, 1)
             if key_text == "-":
-                entered = self._enter_unified_process_pane()
-                return self._adjust_unified_process_rows(-1) or entered
+                return self._in_process_pane(self._adjust_unified_process_rows, -1)
             if key_lower == "p":
                 return self._toggle_unified_process_panel()
             if key_text == "i" or key_name == "KEY_F7":
@@ -7033,11 +6912,9 @@ class NVClientPool:
             if key_name == "KEY_LEFT" or key_lower == "h":
                 return self._set_unified_active_pane("gpu")
             if key_text == "[":
-                entered = self._enter_unified_process_pane()
-                return self._scroll_unified_command(-1) or entered
+                return self._in_process_pane(self._scroll_unified_command, -1)
             if key_text == "]":
-                entered = self._enter_unified_process_pane()
-                return self._scroll_unified_command(1) or entered
+                return self._in_process_pane(self._scroll_unified_command, 1)
 
             process_pane = (
                 self.unified_active_pane == "process"
@@ -7355,10 +7232,7 @@ class NVClientPool:
         """Print GPU stats once and exit (no TUI loop)"""
         current_time = time.strftime("%Y-%m-%d %H:%M:%S")
         terminal_width = _terminal_size().columns
-        if self.compact:
-            separator_width = min(80, terminal_width)
-        else:
-            separator_width = max(20, terminal_width)
+        separator_width = min(80, terminal_width) if self.compact else max(20, terminal_width)
 
         # Get stats
         stats_list, raw_stats_by_client = self.get_client_gpus_info(return_raw=True)
