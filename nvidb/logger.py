@@ -7,7 +7,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from .connection import NVClientPool
+from .connection import BaseClient, NVClientPool
 from . import config
 
 
@@ -191,20 +191,34 @@ class NVLoggerSQLite:
             with self._buffer_lock:
                 self.data_buffer.extend(records)
     
+    @staticmethod
+    def _processes_info(client, stats_df):
+        """Each GPU row's users and their memory ("alice(23082M) gdm(4M)"), or "-".
+
+        One summary call covers the whole host, so the usernames the GPU
+        snapshot lacks cost a single batched `ps` per interval rather than
+        one SSH round trip per GPU.
+        """
+        if stats_df.empty:
+            return []
+        try:
+            _processes, users_by_gpu = client.get_process_summary(stats_df, per_gpu=True)
+            info = []
+            for idx, row in stats_df.iterrows():
+                user_summary = users_by_gpu.get(BaseClient.row_gpu_index(row, idx))
+                info.append(client.format_user_memory_compact(user_summary) if user_summary else "-")
+            return info
+        except Exception as e:
+            # The lookup is shared, so its failure blanks every GPU of the host.
+            for idx in stats_df.index:
+                logging.warning(f"Failed to get process info for GPU {idx}: {e}")
+            return ["-"] * len(stats_df)
+
     def _client_records(self, client, stats_df, timestamp):
         """Record tuples for one client's GPUs."""
         records = []
-        for idx, row in stats_df.iterrows():
-            # Get process information
-            processes_info = "-"
-            try:
-                # .loc: an allowlisted frame keeps the host's row labels.
-                _processes, user_summary = client.get_process_summary(stats_df.loc[[idx]])
-                if user_summary:
-                    processes_info = client.format_user_memory_compact(user_summary)
-            except Exception as e:
-                logging.warning(f"Failed to get process info for GPU {idx}: {e}")
-            
+        rows = zip(stats_df.iterrows(), self._processes_info(client, stats_df))
+        for (idx, row), processes_info in rows:
             # Create record tuple for bulk insert
             records.append((
                 self.session_id,

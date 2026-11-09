@@ -801,7 +801,22 @@ class BaseClient(ABC):
                 self._cpu_last = busy * 100 / total
         return self._cpu_last
 
-    def get_process_summary(self, gpu_stats, detailed: bool = False, *, resolve_users=True):
+    @staticmethod
+    def row_gpu_index(row, label):
+        """The GPU index get_process_summary files a stats row's processes under.
+
+        That is the host's own GPU index, not the row label: an allowlisted
+        frame keeps the host's labels, and the two drift apart once the
+        driver skips a GPU it cannot open.
+        """
+        try:
+            return int(row.get("gpu_index", label))
+        except (TypeError, ValueError):
+            return label
+
+    def get_process_summary(
+        self, gpu_stats, detailed: bool = False, *, resolve_users=True, per_gpu=False
+    ):
         """Get detailed GPU processes information with user summary.
 
         With `detailed`, one extra batched `ps` call per host enriches every GPU
@@ -809,6 +824,9 @@ class BaseClient(ABC):
         thread count) and the full command line.
         With `resolve_users=False`, only the supplied GPU snapshot is used;
         PIDs remain visible before any additional SSH round trips complete.
+        With `per_gpu`, the user summary is split by GPU instead of summed over
+        the host: {gpu_index: {user: MiB}}, keyed by row_gpu_index, so one call
+        resolves the users of every GPU on the host.
         """
         # (entry, pid as text, used MiB) per GPU process.
         process_entries = []
@@ -817,10 +835,7 @@ class BaseClient(ABC):
 
         # First pass: extract processes and collect all pids
         for idx, row in gpu_stats.iterrows():
-            try:
-                gpu_index = int(row.get("gpu_index", idx))
-            except (TypeError, ValueError):
-                gpu_index = idx
+            gpu_index = self.row_gpu_index(row, idx)
 
             for process in row.get("processes") or []:
                 pid = process.get("pid", "N/A")
@@ -886,7 +901,12 @@ class BaseClient(ABC):
             )
 
             if username != "N/A" and memory_value > 0:
-                user_memory_summary[username] = user_memory_summary.get(username, 0) + memory_value
+                summary = (
+                    user_memory_summary.setdefault(entry["gpu_index"], {})
+                    if per_gpu
+                    else user_memory_summary
+                )
+                summary[username] = summary.get(username, 0) + memory_value
 
         return all_processes, user_memory_summary
 

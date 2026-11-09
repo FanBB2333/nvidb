@@ -4,9 +4,12 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import logging
+
 import pandas as pd
 
 from nvidb import logger as nvlogger
+from nvidb.connection import BaseClient
 
 
 class _FakeClient:
@@ -15,6 +18,7 @@ class _FakeClient:
         self.gpu_ids = gpu_ids
         self.gpu_count = gpu_count
         self.full_info_calls = []
+        self.summary_calls = 0
 
     def get_full_gpu_info(self, *, include_advanced=True):
         self.full_info_calls.append(include_advanced)
@@ -39,9 +43,15 @@ class _FakeClient:
         ]
         return pd.DataFrame(rows), {"attached_gpus": str(self.gpu_count)}
 
-    def get_process_summary(self, gpu_stats):
-        row = gpu_stats.iloc[0]
-        return [], {row["processes"][0]["username"]: 500}
+    def get_process_summary(self, gpu_stats, *, per_gpu=False):
+        assert per_gpu
+        self.summary_calls += 1
+        users_by_gpu = {}
+        for _label, row in gpu_stats.iterrows():
+            for process in row["processes"]:
+                users = users_by_gpu.setdefault(int(row["gpu_index"]), {})
+                users[process["username"]] = users.get(process["username"], 0) + 500
+        return [], users_by_gpu
 
     def format_user_memory_compact(self, user_summary):
         return " ".join(f"{u}({m}M)" for u, m in user_summary.items())
@@ -71,8 +81,12 @@ def test_rows_reach_the_db_while_the_session_runs(tmp_path, monkeypatch):
     assert len(_rows(log.db_path)) >= 6  # three ticks written before stop
     log.stop_logging()
     assert log.data_buffer == []
-    assert _rows(log.db_path)[0] == ("node", 0, "GPU0", "P2 100.00 W/300.00 W", "user0(500M)")
+    assert _rows(log.db_path)[:2] == [
+        ("node", 0, "GPU0", "P2 100.00 W/300.00 W", "user0(500M)"),
+        ("node", 1, "GPU1", "P2 100.00 W/300.00 W", "user1(500M)"),
+    ]
     assert set(client.full_info_calls) == {False}
+    assert client.summary_calls == len(client.full_info_calls)  # one per host per tick
     with sqlite3.connect(log.db_path) as conn:
         assert conn.execute("SELECT status FROM log_sessions WHERE id = ?", (log.session_id,)).fetchone() == (
             "completed",
@@ -84,6 +98,69 @@ def test_only_allowlisted_gpus_are_logged(tmp_path):
     log._collect_data()
     log._flush_buffer()
     assert _rows(log.db_path) == [("node", 1, "GPU1", "P2 100.00 W/300.00 W", "user1(500M)")]
+
+
+class _ShellClient(BaseClient):
+    """The real process summary over a fake shell that records each command."""
+
+    def __init__(self, stats):
+        super().__init__()
+        self.description = "lab1"
+        self.stats = stats
+        self.commands = []
+
+    def connect(self, *, allow_prompt=True, announce=True):
+        return True
+
+    def execute_command(self, command):
+        self.commands.append(command)
+        return "101 alice\n102 bob\n103 alice\n" if command.startswith("ps ") else ""
+
+    def get_full_gpu_info(self, *, include_advanced=True):
+        return self.stats.copy(), {}
+
+
+def _process(pid, mib, username=None):
+    return {"pid": pid, "used_memory": f"{mib} MiB", "username": username}
+
+
+def test_one_user_lookup_per_host_and_each_gpu_keeps_its_own_users(tmp_path):
+    # alice runs on both GPUs: a host-wide summary leaking into a row would
+    # show her 900M, not the 700M/200M each GPU holds.
+    client = _ShellClient(pd.DataFrame([
+        {"gpu_index": 0, "product_name": "GPU0", "processes": [_process(101, 700), _process(102, 300)]},
+        {"gpu_index": 1, "product_name": "GPU1", "processes": [_process(103, 200), _process(104, 50, "carol")]},
+        {"gpu_index": 2, "product_name": "GPU2", "processes": []},
+    ]))
+    log = _logger(tmp_path, client)
+    log._collect_data()
+    log._flush_buffer()
+    assert [command for command in client.commands if command.startswith("ps ")] == [
+        "ps -o pid=,user= -p 101,102,103"
+    ]
+    assert [(gpu, users) for _node, gpu, _name, _power, users in _rows(log.db_path)] == [
+        (0, "alice(700M) bob(300M)"),
+        (1, "alice(200M) carol(50M)"),
+        (2, "-"),
+    ]
+
+
+def test_a_failed_user_lookup_blanks_every_gpu_of_that_host(tmp_path, monkeypatch, caplog):
+    client = _FakeClient()
+
+    def unreachable(gpu_stats, *, per_gpu=False):
+        raise OSError("ssh dropped")
+
+    monkeypatch.setattr(client, "get_process_summary", unreachable)
+    log = _logger(tmp_path, client)
+    with caplog.at_level(logging.WARNING):
+        log._collect_data()
+    log._flush_buffer()
+    assert [row[-1] for row in _rows(log.db_path)] == ["-", "-"]
+    assert [record.getMessage() for record in caplog.records] == [
+        "Failed to get process info for GPU 0: ssh dropped",
+        "Failed to get process info for GPU 1: ssh dropped",
+    ]
 
 
 def test_a_failed_write_keeps_the_rows_for_the_next_tick(tmp_path, monkeypatch):
