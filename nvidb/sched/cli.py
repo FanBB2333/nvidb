@@ -217,6 +217,15 @@ def _refresh(scheduler: Scheduler, args) -> Dict[str, Any]:
     return _maybe_tick(scheduler, args, force=args.tick)
 
 
+def _node_filter(scheduler: Scheduler, query: Optional[str]) -> Optional[str]:
+    """The node a `--node` filter names.
+
+    An unknown or ambiguous name filters on itself and matches nothing,
+    rather than resolving to None and listing every node's work.
+    """
+    return (dbm.resolve_node_name(scheduler.conn, query) or query) if query else None
+
+
 def _resolve_ids(raw_ids: Sequence[str]) -> List[int]:
     return [
         int(part)
@@ -944,9 +953,7 @@ def cmd_pools(args) -> int:
 def cmd_lanes(args) -> int:
     with closing(_open(args)) as scheduler:
         _refresh(scheduler, args)
-        # An unknown or ambiguous name filters on itself and matches nothing,
-        # rather than resolving to None and listing every node's lanes.
-        node = (dbm.resolve_node_name(scheduler.conn, args.node) or args.node) if args.node else None
+        node = _node_filter(scheduler, args.node)
         lanes = scheduler.lanes(node=node)
         if args.json:
             _print_json({"lanes": lanes})
@@ -1033,12 +1040,9 @@ def cmd_lane_pause(args) -> int:
             _print_json({"ok": True, "lane": lane.to_dict(), "tick": summary})
         else:
             print(
-                f"lane {lane.name} {'paused' if paused else 'resumed'}"
-                + (
-                    "; jobs already running are left alone"
-                    if paused
-                    else ""
-                )
+                f"lane {lane.name} paused; jobs already running are left alone"
+                if paused
+                else f"lane {lane.name} resumed"
             )
         return 0
 
@@ -1112,16 +1116,15 @@ def cmd_lane_runner(args) -> int:
                     )
                 return 0
 
-            outcome = scheduler.stop_lane_runner(args.lane, hard=args.hard or action == "restart")
-            if action == "restart":
-                summary = _maybe_tick(scheduler, args)
-                if args.json:
-                    _print_json({"ok": True, **outcome, "tick": summary})
-                else:
-                    print(f"lane {outcome['lane']}: runner restarted")
-                return 0
+            restart = action == "restart"
+            outcome = scheduler.stop_lane_runner(args.lane, hard=args.hard or restart)
+            payload = {"ok": True, **outcome}
+            if restart:
+                payload["tick"] = _maybe_tick(scheduler, args)
             if args.json:
-                _print_json({"ok": True, **outcome})
+                _print_json(payload)
+            elif restart:
+                print(f"lane {outcome['lane']}: runner restarted")
             else:
                 print(
                     f"lane {outcome['lane']}: runner asked to stop"
@@ -1218,10 +1221,7 @@ def cmd_submit(args) -> int:
                     f"--gpu-ids expects comma-separated GPU indices such as 4,5,6,7, got {item!r}",
                     as_json=args.json,
                 )
-        if args.gpus is not None:
-            gpus = args.gpus
-        else:
-            gpus = len(pinned_gpus) if pinned_gpus else 1
+        gpus = args.gpus if args.gpus is not None else (len(pinned_gpus) or 1)
         if gpus < 0:
             return _error("--gpus cannot be negative (use 0 for CPU-only work)", as_json=args.json)
         if args.retries < 0:
@@ -1253,10 +1253,10 @@ def cmd_submit(args) -> int:
             return _error(str(error), as_json=args.json)
 
         summary = _maybe_tick(scheduler, args)
-        job = dbm.get_job(scheduler.conn, job_id)
-
         if args.wait:
             job = _wait_for(scheduler, [job_id], timeout=args.wait_timeout)[0]
+        else:
+            job = dbm.get_job(scheduler.conn, job_id)
 
         if args.json:
             _print_json({"ok": True, "job": job.to_dict(), "tick": summary})
@@ -1288,25 +1288,23 @@ def cmd_submit(args) -> int:
 def cmd_list(args) -> int:
     with closing(_open(args)) as scheduler:
         _refresh(scheduler, args)
-        states = args.state or None
-        if args.active:
-            states = ["pending", "running"]
         if args.held:
             jobs = dbm.held_jobs(scheduler.conn)
         else:
             jobs = dbm.list_jobs(
                 scheduler.conn,
-                states=states,
-                node=(dbm.resolve_node_name(scheduler.conn, args.node) or args.node) if args.node else None,
+                states=["pending", "running"] if args.active else (args.state or None),
+                node=_node_filter(scheduler, args.node),
                 limit=args.number,
                 newest_first=bool(args.number),
             )
             if args.number:
-                jobs = list(reversed(jobs))
+                jobs.reverse()
+        rows = [job.to_dict() for job in jobs]
         if args.json:
-            _print_json({"jobs": [job.to_dict() for job in jobs]})
+            _print_json({"jobs": rows})
         else:
-            print(_job_table([job.to_dict() for job in jobs], indent=""))
+            print(_job_table(rows, indent=""))
         return 0
 
 
@@ -1654,19 +1652,16 @@ def cmd_priority(args) -> int:
                 print(f"job {job.id} priority: {job.priority}")
             return 0
 
-        text = args.value
         try:
-            amount = int(text)
+            amount = int(args.value)
         except ValueError:
             return _error(
-                f"invalid priority {text!r} (use 5, +1, or -2)", as_json=args.json
+                f"invalid priority {args.value!r} (use 5, +1, or -2)", as_json=args.json
             )
-        relative = text.startswith(("+", "-"))
+        relative = args.value.startswith(("+", "-"))
+        setter = scheduler.adjust_priority if relative else scheduler.set_priority
         try:
-            if relative:
-                value = scheduler.adjust_priority(args.id, amount)
-            else:
-                value = scheduler.set_priority(args.id, amount)
+            value = setter(args.id, amount)
         except ValueError as error:
             return _error(str(error), as_json=args.json)
         if value is None:
