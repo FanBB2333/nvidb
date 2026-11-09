@@ -142,13 +142,10 @@ def _csv_ints(value: Optional[str]) -> List[int]:
         return []
     out = []
     for part in str(value).split(","):
-        part = part.strip()
-        if not part:
-            continue
-        try:
+        try:  # int() strips whitespace itself and rejects empty parts
             out.append(int(part))
         except ValueError:
-            continue
+            pass
     return out
 
 

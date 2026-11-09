@@ -794,12 +794,8 @@ def get_lanes(conn: sqlite3.Connection, node: Optional[str] = None) -> List[Lane
     Sorted in Python rather than SQL because the GPU part of a lane name is
     numeric: "box:10" belongs after "box:2", not before it.
     """
-    if node:
-        rows = conn.execute(
-            "SELECT * FROM lanes WHERE node = ?", (node,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM lanes").fetchall()
+    where, params = ("WHERE node = ?", (node,)) if node else ("", ())
+    rows = conn.execute(f"SELECT * FROM lanes {where}", params)
     lanes = [Lane.from_row(row) for row in rows]
     positions = {
         row["name"]: index
@@ -853,12 +849,12 @@ def lane_jobs(
     """
     states = list(states) if states else ["pending", "running"]
     placeholders = ", ".join("?" for _ in states)
-    rows = conn.execute(
+    return _select_jobs(
+        conn,
         f"SELECT * FROM jobs WHERE lane = ? AND state IN ({placeholders}) "
         "ORDER BY lane_seq IS NULL, lane_seq ASC, id ASC",
         (lane, *states),
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+    )
 
 
 def next_lane_seq(conn: sqlite3.Connection, lane: str) -> int:
@@ -887,11 +883,12 @@ def renumber_lane(conn: sqlite3.Connection, lane: str, ordered_ids: Sequence[int
             "WHERE lane = ? AND state = 'running'",
             (lane,),
         ).fetchone()["top"] or 0)
-        for position, job_id in enumerate(ordered_ids, start=1):
-            conn.execute(
-                "UPDATE jobs SET lane_seq = ?, updated_at = ? WHERE id = ?",
-                (base + position * LANE_STEP, utcnow(), int(job_id)),
-            )
+        now = utcnow()
+        conn.executemany(
+            "UPDATE jobs SET lane_seq = ?, updated_at = ? WHERE id = ?",
+            [(base + position * LANE_STEP, now, int(job_id))
+             for position, job_id in enumerate(ordered_ids, start=1)],
+        )
 
 
 # --- jobs ------------------------------------------------------------------
@@ -935,12 +932,10 @@ def insert_job(conn: sqlite3.Connection, **fields) -> int:
 def update_job(conn: sqlite3.Connection, job_id: int, **fields) -> None:
     if not fields:
         return
-    if "gpu_ids" in fields and isinstance(fields["gpu_ids"], (list, tuple)):
+    if isinstance(fields.get("gpu_ids"), (list, tuple)):
         fields["gpu_ids"] = ",".join(str(x) for x in fields["gpu_ids"])
-    if "gpu_constraint" in fields and isinstance(fields["gpu_constraint"], (list, tuple)):
-        fields["gpu_constraint"] = ",".join(str(x) for x in fields["gpu_constraint"]) or None
-    for key in ("depends_on", "depends_any"):
-        if key in fields and isinstance(fields[key], (list, tuple)):
+    for key in ("gpu_constraint", "depends_on", "depends_any"):
+        if isinstance(fields.get(key), (list, tuple)):
             fields[key] = ",".join(str(x) for x in fields[key]) or None
     # Callers pass decoded values; a plain string is a result, not JSON text.
     if fields.get("result") is not None:
@@ -957,6 +952,10 @@ def update_job(conn: sqlite3.Connection, job_id: int, **fields) -> None:
 def get_job(conn: sqlite3.Connection, job_id: int) -> Optional[Job]:
     row = conn.execute("SELECT * FROM jobs WHERE id = ?", (int(job_id),)).fetchone()
     return Job.from_row(row) if row else None
+
+
+def _select_jobs(conn: sqlite3.Connection, sql: str, params: Sequence = ()) -> List[Job]:
+    return [Job.from_row(row) for row in conn.execute(sql, params)]
 
 
 def list_jobs(
@@ -982,15 +981,15 @@ def list_jobs(
     if limit:
         sql += " LIMIT ?"
         params.append(int(limit))
-    return [Job.from_row(row) for row in conn.execute(sql, params)]
+    return _select_jobs(conn, sql, params)
 
 
 def pending_jobs(conn: sqlite3.Connection) -> List[Job]:
     """Pending jobs in dispatch order: highest priority first, then FIFO."""
-    rows = conn.execute(
-        "SELECT * FROM jobs WHERE state = 'pending' ORDER BY priority DESC, id ASC"
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+    return _select_jobs(
+        conn,
+        "SELECT * FROM jobs WHERE state = 'pending' ORDER BY priority DESC, id ASC",
+    )
 
 
 def dependents_of(conn: sqlite3.Connection, job_id: int) -> List[Job]:
@@ -1007,19 +1006,19 @@ def dependents_of(conn: sqlite3.Connection, job_id: int) -> List[Job]:
 
 def _waiting_jobs(conn: sqlite3.Connection) -> List[Job]:
     """Unfinished jobs that wait on at least one other job."""
-    rows = conn.execute(
+    return _select_jobs(
+        conn,
         "SELECT * FROM jobs WHERE state IN ('pending', 'running') "
-        "AND (depends_on IS NOT NULL OR depends_any IS NOT NULL) ORDER BY id"
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+        "AND (depends_on IS NOT NULL OR depends_any IS NOT NULL) ORDER BY id",
+    )
 
 
 def held_jobs(conn: sqlite3.Connection) -> List[Job]:
-    rows = conn.execute(
+    return _select_jobs(
+        conn,
         "SELECT * FROM jobs WHERE state = 'pending' AND held_reason IS NOT NULL "
-        "ORDER BY id"
-    ).fetchall()
-    return [Job.from_row(row) for row in rows]
+        "ORDER BY id",
+    )
 
 
 # --- orphaned processes ----------------------------------------------------
@@ -1049,12 +1048,8 @@ def add_orphan(
 def list_orphans(
     conn: sqlite3.Connection, node: Optional[str] = None
 ) -> List[Dict[str, Any]]:
-    if node:
-        rows = conn.execute(
-            "SELECT * FROM orphans WHERE node = ? ORDER BY id", (node,)
-        ).fetchall()
-    else:
-        rows = conn.execute("SELECT * FROM orphans ORDER BY id").fetchall()
+    where, params = ("WHERE node = ?", (node,)) if node else ("", ())
+    rows = conn.execute(f"SELECT * FROM orphans {where} ORDER BY id", params)
     return [dict(row) for row in rows]
 
 
