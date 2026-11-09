@@ -3994,23 +3994,16 @@ class NVClientPool:
         top_border = card_rule("╭", "╮")
         middle_border = card_rule("├", "┤")
         bottom_border = card_rule("╰", "╯")
+        side_l = colored(f"{border_vertical} ", "dark_grey")
+        side_r = colored(f" {border_vertical}", "dark_grey")
 
-        def card_line(content):
-            return (
-                colored(f"{border_vertical} ", "dark_grey")
-                + content
-                + colored(f" {border_vertical}", "dark_grey")
-            )
         lines = [top_border]
         for row_index, (_, row) in enumerate(table.iterrows()):
             capacity = self._unified_gpu_capacity(row)
             utilization = clean(row.get("util")).replace(" ", "")
             status, utilization_color = utilization_status(capacity["utilization"])
-            marker = (
-                "› "
-                if pane_focused and row_index == selected_row
-                else "  "
-            )
+            is_selected = pane_focused and row_index == selected_row
+            marker = "› " if is_selected else "  "
             # Node name first: the node is what users scan for before the GPU index.
             gpu_badge = (
                 f"{marker}{clean(row.get('Node'))} "
@@ -4128,7 +4121,7 @@ class NVClientPool:
                 identity_fields,
                 drop_order=("host",),
                 shrink_order=("model", "host", "gpu"),
-                highlight=(pane_focused and row_index == selected_row),
+                highlight=is_selected,
             )
             load_line = fit_fields(
                 load_fields,
@@ -4149,18 +4142,10 @@ class NVClientPool:
                 for offset in range(4):
                     row_line_map[len(lines) + offset] = row_index
             lines.extend(
-                [
-                    card_line(identity_line),
-                    card_line(load_line),
-                    card_line(memory_line),
-                    card_line(auxiliary_line),
-                    (
-                        bottom_border
-                        if row_index == len(table) - 1
-                        else middle_border
-                    ),
-                ]
+                side_l + content + side_r
+                for content in (identity_line, load_line, memory_line, auxiliary_line)
             )
+            lines.append(bottom_border if row_index == len(table) - 1 else middle_border)
         return "\n".join(lines)
 
     def _get_unified_node_status_lines(self, raw_stats_by_client, *, errors_only=False):
@@ -4740,7 +4725,8 @@ class NVClientPool:
                 ("Cancel", "key", "\x1b", "cyan"),
             ]
         if unified:
-            process_focused = self._process_panel_visible() and self.unified_active_pane == "process"
+            panel_visible = self._process_panel_visible()
+            process_focused = panel_visible and self.unified_active_pane == "process"
             if self.unified_process_filter_editing:
                 controls += [
                     ("Apply search", "key", "\n", "cyan"),
@@ -4755,7 +4741,7 @@ class NVClientPool:
             controls += [
                 (f"Filter:{self.UNIFIED_FILTER_LABELS[self._get_unified_filter_mode()]} ▾", "menu", "filter", "cyan"),
                 (f"Sort:{self._get_unified_sort_mode()} ▾", "menu", "sort", "cyan"),
-                ("Hide processes" if self._process_panel_visible() else "Processes", "key", "p", "cyan"),
+                ("Hide processes" if panel_visible else "Processes", "key", "p", "cyan"),
                 ("Single-line" if self.unified_detailed else "Detailed", "key", "d", "cyan"),
                 ("Find process /", "key", "/", "cyan"),
                 ("History " + ("on" if self.unified_show_trends else "off"), "key", "t", "cyan"),
@@ -4764,7 +4750,7 @@ class NVClientPool:
                 ("Previous GPUs", "gpu_page", -1, "cyan"),
                 ("Next GPUs", "gpu_page", 1, "cyan"),
             ]
-            if self._process_panel_visible():
+            if panel_visible:
                 if not process_focused:
                     controls.append(("Sort processes ▾", "menu", "process_sort", "cyan"))
                 controls += [
@@ -5115,11 +5101,10 @@ class NVClientPool:
             must_keep_names = ("GPU", "util", "mem_util")
         must_keep = [column for column in must_keep_names if column in all_columns]
 
-        min_widths_for_cols = {}
-        for col in all_columns:
-            min_width = min_widths.get(col, 12)
-            label = column_labels.get(col, col)
-            min_widths_for_cols[col] = max(min_width, display_width(str(label)))
+        min_widths_for_cols = {
+            col: max(min_widths.get(col, 12), display_width(str(column_labels.get(col, col))))
+            for col in all_columns
+        }
 
         def min_table_width(cols) -> int:
             if not cols:
@@ -5143,27 +5128,20 @@ class NVClientPool:
 
         df_display = df[selected_columns]
 
-        # Compute content width for each column
-        content_widths = {}
-        for col in selected_columns:
-            max_len = display_width(str(col))
-            for value in df_display[col]:
-                value_len = display_width(str(value))
-                if value_len > max_len:
-                    max_len = value_len
-            content_widths[col] = max_len
-
-        desired_widths = {}
-        min_widths_selected = {}
-        for col in selected_columns:
-            min_width = min_widths_for_cols.get(col, 12)
-            min_widths_selected[col] = min_width
-            desired_widths[col] = max(min_width, content_widths.get(col, min_width))
+        min_widths_selected = {col: min_widths_for_cols[col] for col in selected_columns}
+        # Wide enough for the column key and every value, never below the minimum.
+        desired_widths = {
+            col: max(
+                min_widths_selected[col],
+                display_width(str(col)),
+                *(display_width(str(value)) for value in df_display[col]),
+            )
+            for col in selected_columns
+        }
 
         total_separator_width = separator_width * (len(selected_columns) - 1)
-        available_width = max_content_width - total_separator_width  # available for column contents
-        if available_width < 1:
-            available_width = 1
+        # Available for column contents.
+        available_width = max(1, max_content_width - total_separator_width)
 
         min_total = sum(min_widths_selected.values())
         desired_total = sum(desired_widths.values())
@@ -5288,7 +5266,7 @@ class NVClientPool:
             if name not in df.columns:
                 return None
             try:
-                value = float(df.iloc[row_index][name])
+                value = float(df[name].iat[row_index])
             except (TypeError, ValueError):
                 return None
             # A GPU with an unknown link shares a float64 column with ones
@@ -5341,7 +5319,7 @@ class NVClientPool:
         header_styled_parts = []
         header_column = 2
         for col in selected_columns:
-            width = column_widths.get(col, 12)
+            width = column_widths[col]
             col_name = truncate_text(str(column_labels.get(col, col)), width)
             cell = align_text(col_name, width)
             header_parts.append(cell)
@@ -5366,7 +5344,7 @@ class NVClientPool:
             row_util = str(row.get("util", "0"))
             row_util_color = get_utilization_color(row_util)
             for col in selected_columns:
-                width = column_widths.get(col, 12)
+                width = column_widths[col]
                 raw_value = row.get(col, "")
                 value = truncate_text(
                     raw_value,
