@@ -86,7 +86,7 @@ servers:
 
   # Example server reached through a jump host from ~/.ssh/config.
   # A comma-separated value such as "login-a,login-b" enables multiple hops.
-  - hostname: "10.0.0.42"
+  - hostname: "192.0.2.42"
     port: 22
     username: "user2"
     nickname: "GPU Server via Jump Host"
@@ -98,7 +98,7 @@ servers:
     # gpu_ids: [0, 1]
 
   # Example server with password authentication
-  - hostname: "192.168.1.100"
+  - hostname: "192.0.2.100"
     port: 22
     username: "admin"
     password: "your_password_here"  # Optional, will prompt if not set

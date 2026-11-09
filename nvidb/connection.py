@@ -166,8 +166,8 @@ def _dcgm_metric_row(gpu):
     dram = _dcgm_percent(gpu.get("dram_active"))
     # Speed of light: the busiest of the pipes and DRAM.
     bounds = pipes + ([dram] if dram is not None else [])
-    instruction_throughput = max(pipes) if pipes else None
-    sol = max(bounds) if bounds else None
+    instruction_throughput = max(pipes, default=None)
+    sol = max(bounds, default=None)
     # The derived values are already 0-100, so they skip the ratio scaling.
     return {
         "GPU": gpu["gpu_index"],
@@ -433,10 +433,6 @@ class BaseClient(ABC):
         """Execute a command and return the output"""
         pass
 
-    def _chunked(self, items, chunk_size: int):
-        for i in range(0, len(items), chunk_size):
-            yield items[i : i + chunk_size]
-
     def get_pid_user_map(self, pids, chunk_size: int = 128):
         """Batch query pid -> username mapping via a single ps call (or a few chunked calls)."""
         details = self._query_pid_details(list(dict.fromkeys(pids)), ("pid", "user"), chunk_size)
@@ -454,8 +450,8 @@ class BaseClient(ABC):
     def _query_pid_details(self, pids, fields, chunk_size: int):
         selector = ",".join(f"{field}=" for field in fields)
         details = {}
-        for pid_chunk in self._chunked(pids, chunk_size):
-            pid_list = ",".join(pid_chunk)
+        for start in range(0, len(pids), chunk_size):
+            pid_list = ",".join(pids[start : start + chunk_size])
             output = self.execute_command(f"ps -o {selector} -p {pid_list}")
             for line in output.splitlines():
                 # strip() first: the maxsplit tail keeps trailing whitespace.
@@ -505,14 +501,11 @@ class BaseClient(ABC):
         if nvml_error is not None:
             stats, system_info = self._nvidia_smi_base_info()
             system_info["fallback_reason"] = nvml_error
-        if stats.empty:
+        if stats.empty and self.connected is False:
             # The link can die mid-fetch. Say so, instead of letting one tick
             # look like a machine that never had an NVIDIA GPU.
-            if self.connected is False:
-                return pd.DataFrame(), self._connection_error_info()
-            return stats, system_info
-
-        if not include_advanced:
+            return pd.DataFrame(), self._connection_error_info()
+        if stats.empty or not include_advanced:
             return stats, system_info
         return self._add_advanced_gpu_info(stats, system_info)
 
@@ -594,7 +587,7 @@ class BaseClient(ABC):
             for gpu_index, gpu in enumerate(root.findall("gpu")):
                 pci = gpu.find("pci")
                 # nvidia-smi spells widths as "16x"; parse_link_number copes.
-                link_info = pci.find("pci_gpu_link_info") if pci is not None else None
+                link_info = gpu.find("pci/pci_gpu_link_info")
                 fb_memory_usage = gpu.find("fb_memory_usage")
                 utilization = gpu.find("utilization")
                 gpu_power_readings = gpu.find("gpu_power_readings")
@@ -611,7 +604,6 @@ class BaseClient(ABC):
                     power_draw = _xml_text(gpu_power_readings, "instant_power_draw")
 
                 # Same shape as the NVML process entries.
-                processes_element = gpu.find("processes")
                 processes = [
                     {
                         "pid": _xml_text(process_info, "pid"),
@@ -622,11 +614,7 @@ class BaseClient(ABC):
                         "type": _xml_text(process_info, "type"),
                         "username": _xml_text(process_info, "username", None),
                     }
-                    for process_info in (
-                        processes_element.findall("process_info")
-                        if processes_element is not None
-                        else ()
-                    )
+                    for process_info in gpu.findall("processes/process_info")
                 ]
 
                 rows.append(
@@ -642,7 +630,7 @@ class BaseClient(ABC):
                         "free": _xml_text(fb_memory_usage, "free"),
                         "gpu_util": _xml_text(utilization, "gpu_util"),
                         "memory_util": _xml_text(utilization, "memory_util"),
-                        "gpu_temp": _xml_text(gpu.find("temperature"), "gpu_temp"),
+                        "gpu_temp": _xml_text(gpu, "temperature/gpu_temp"),
                         "power_state": power_state,
                         "power_draw": power_draw,
                         "current_power_limit": _xml_text(gpu_power_readings, "current_power_limit"),
@@ -841,14 +829,11 @@ class BaseClient(ABC):
                 gpu_instance_id = process.get("gpu_instance_id")
                 compute_instance_id = process.get("compute_instance_id")
 
-                memory_value = 0
-                if used_memory != "N/A":
-                    try:
-                        memory_value = int(
-                            float(str(used_memory).replace("MiB", "").strip())
-                        )
-                    except (TypeError, ValueError):
-                        memory_value = 0
+                try:
+                    memory_value = int(float(str(used_memory).replace("MiB", "").strip()))
+                except (TypeError, ValueError):
+                    # "N/A" and other non-numeric readings count as nothing.
+                    memory_value = 0
 
                 pid_str = str(pid).strip()
                 if pid_str and pid_str != "N/A":
@@ -857,11 +842,9 @@ class BaseClient(ABC):
                         pids.append(pid_str)
 
                 entry = {
-                    "gpu_instance_id": (
-                        gpu_instance_id if gpu_instance_id is not None else "N/A"
-                    ),
+                    "gpu_instance_id": "N/A" if gpu_instance_id is None else gpu_instance_id,
                     "compute_instance_id": (
-                        compute_instance_id if compute_instance_id is not None else "N/A"
+                        "N/A" if compute_instance_id is None else compute_instance_id
                     ),
                     "pid": pid,
                     "type": process.get("type") or "N/A",
@@ -1070,17 +1053,10 @@ class RemoteClient(BaseClient):
     def _reconnect_locked(self) -> bool:
         self._close_link_locked()
         self._reconnect_attempts += 1
-        try:
-            reconnected = self.connect(allow_prompt=False, announce=False)
-        except Exception as error:
-            logging.debug(msg=f"Reconnect to {self.description} failed: {error}")
-            self._set_connect_error(f"{type(error).__name__}: {error}", error_type="connect")
-            reconnected = False
-
-        if reconnected:
+        # connect() turns every failure into last_connect_error instead of
+        # raising, and clears the backoff itself once it succeeds.
+        if self.connect(allow_prompt=False, announce=False):
             logging.info(msg=f"Reconnected to {self.host}:{self.port} as {self.username}")
-            self._reconnect_attempts = 0
-            self._reconnect_after = 0.0
             return True
 
         index = min(self._reconnect_attempts - 1, len(self.RECONNECT_BACKOFF_SECONDS) - 1)
@@ -1337,11 +1313,10 @@ class RemoteClient(BaseClient):
                 command=command,
                 timeout=self.COMMAND_TIMEOUT_SECONDS,
             )
-            result = stdout.read().decode()
+            return stdout.read().decode()
         except Exception as error:
             self._mark_link_lost(error)
             raise
-        return result
 
 
 
