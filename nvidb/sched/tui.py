@@ -886,13 +886,7 @@ class QueueTUI:
             for position, node in enumerate(self.nodes):
                 if node.get("name") == self.job_scope_node:
                     self.node_index = position
-                    gpu_ids = {
-                        gpu.get("index") for gpu in (node.get("gpus") or [])
-                    }
-                    if (
-                        self.job_scope_gpu is not None
-                        and self.job_scope_gpu not in gpu_ids
-                    ):
+                    if self.job_scope_gpu not in {gpu.get("index") for gpu in node.get("gpus") or []}:
                         self.job_scope_gpu = None
                     return
             self.job_scope_node = None
@@ -1079,15 +1073,7 @@ class QueueTUI:
         self._header_regions = [(0, 0, len(_TITLE) - 1, ("help", None))]
         segments = [(" ", None)]
         count_column = 1
-        for label, style in (
-            ("running", "green"),
-            ("pending", "yellow"),
-            ("completed", "cyan"),
-            ("failed", "red"),
-            ("cancelled", "bright_black"),
-            ("timeout", "red"),
-            ("lost", "red"),
-        ):
+        for label in ("running", "pending", "completed", "failed", "cancelled", "timeout", "lost"):
             if counts.get(label):
                 if len(segments) > 1:
                     segments.append((" · ", "bright_black"))
@@ -1102,7 +1088,7 @@ class QueueTUI:
                         ("filter", filter_name),
                     )
                 )
-                segments.append((count_text, style))
+                segments.append((count_text, STATE_STYLE[label]))
                 count_column += display_width(count_text)
         if len(segments) == 1:
             segments.append(("queue empty", "bright_black"))
@@ -1155,9 +1141,10 @@ class QueueTUI:
             meta, width,
             meta_style="yellow" if keeper.get("installed") and not keeper.get("running") else "bright_black",
         )
+        unscoped = self._scope_label() is None
         controls = [
-            (f"{'● ' if self.filter == value and self._scope_label() is None else ''}{FILTER_TITLES[value]} {count}",
-             "filter", value, "cyan" if self.filter == value and self._scope_label() is None else color)
+            (f"{'● ' if unscoped and self.filter == value else ''}{FILTER_TITLES[value]} {count}",
+             "filter", value, "cyan" if unscoped and self.filter == value else color)
             for count, value, color in (
                 (running + waiting, "active", "bright_black"),
                 (running, "running", "green"),
@@ -1542,7 +1529,7 @@ class QueueTUI:
     def _flow_gpu_segments(self, node, gpu, lane, running, width: int) -> list:
         """One GPU row of the task flow: status, activity, then its lane queue."""
         gpu_index = gpu["index"]
-        queued = list((lane or {}).get("queued") or [])
+        queued = (lane or {}).get("queued") or []
         activity, activity_style = self._flow_gpu_activity(node, gpu, running, width)
         util = gpu.get("util_percent")
         util_text = f"{int(util):>3}%" if util is not None else "  -%"
@@ -1595,9 +1582,9 @@ class QueueTUI:
         """Visual task pools: node → GPU → running job → ordered lane queue."""
         self._reset_node_regions()
         snapshot = self._snapshot
-        active = list(snapshot.get("jobs") or [])
+        active = snapshot.get("jobs") or []
         job_map = self._flow_job_map(snapshot)
-        lanes = list(snapshot.get("lanes") or [])
+        lanes = snapshot.get("lanes") or []
         gpu_count = sum(len(node.get("gpus") or []) for node in self.nodes)
         running_count = len({job["id"] for job in active if job.get("state") == "running"})
         pending_count = len({job["id"] for job in active if job.get("state") == "pending"})
@@ -1800,11 +1787,7 @@ class QueueTUI:
         # The GPU model lives on the node line: nodes are almost always
         # homogeneous, so saying it once frees the grid cells to show nothing
         # but occupancy.
-        models = []
-        for gpu in node.get("gpus") or []:
-            name = gpu.get("name") or "-"
-            if name not in models:
-                models.append(name)
+        models = list(dict.fromkeys(gpu.get("name") or "-" for gpu in node.get("gpus") or []))
         model_text = (
             f" · {len(node.get('gpus') or [])}× {'/'.join(models)}"
             if models
@@ -2412,7 +2395,7 @@ class QueueTUI:
                 width,
             )
         ]
-        columns = list(JOB_COLUMNS)
+        columns = JOB_COLUMNS
         if width < 100:
             columns = [column for column in columns if column[0] not in ("USED", "NODE")]
         used = sum(size + 1 for _, size, _ in columns)
