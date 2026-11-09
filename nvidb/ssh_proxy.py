@@ -149,6 +149,16 @@ class _ProxyJumpSocket(socket.socket):
                     process.wait()
 
 
+def close_quietly(*resources) -> None:
+    """Close each resource that exists; a failed close changes nothing here."""
+    for resource in resources:
+        if resource is not None:
+            try:
+                resource.close()
+            except Exception:
+                pass
+
+
 def open_proxyjump_socket(
     proxyjump,
     hostname: str,

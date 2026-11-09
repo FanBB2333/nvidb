@@ -40,7 +40,7 @@ from .mouse import (
 from .nvml import PynvmlCollector, make_nvml_agent_command
 from .process_view import ProcessPanel
 from .tui_controls import PAGE_DOWN_KEYS, PAGE_UP_KEYS, ActionMenu, HoverState, action_bar
-from .ssh_proxy import open_proxyjump_socket
+from .ssh_proxy import close_quietly, open_proxyjump_socket
 from .tui_theme import (
     ANSI_THEMES,
     DiffScreen,
@@ -942,18 +942,11 @@ class RemoteClient(BaseClient):
         return client
 
     def _close_proxy(self):
-        if self._proxy is not None:
-            try:
-                self._proxy.close()
-            except Exception:
-                pass
+        close_quietly(self._proxy)
         self._proxy = None
 
     def _close_ssh(self):
-        try:
-            self.client.close()
-        except Exception:
-            pass
+        close_quietly(self.client)
         self._close_proxy()
 
     def _connect_client(self, *, batch_mode: bool = False, **kwargs):

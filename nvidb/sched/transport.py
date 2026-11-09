@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass
 from typing import Optional
 
-from ..ssh_proxy import open_proxyjump_socket
+from ..ssh_proxy import close_quietly, open_proxyjump_socket
 
 DEFAULT_CONNECT_TIMEOUT = 8.0
 DEFAULT_COMMAND_TIMEOUT = 30.0
@@ -167,7 +167,7 @@ class SSHTransport(Transport):
                 kwargs["sock"] = proxy
             client.connect(**kwargs)
         except Exception as error:
-            _close_quietly(client, proxy)
+            close_quietly(client, proxy)
             raise TransportError(f"{self.name}: {type(error).__name__}: {error}") from error
 
         self._client = client
@@ -184,7 +184,7 @@ class SSHTransport(Transport):
         return self._connect_locked()
 
     def _close_locked(self) -> None:
-        _close_quietly(self._client, self._proxy)
+        close_quietly(self._client, self._proxy)
         self._client = self._proxy = None
 
     def close(self) -> None:
@@ -220,13 +220,3 @@ class SSHTransport(Transport):
             raise TransportError(
                 f"{self.name}: command failed: {type(last_error).__name__}: {last_error}"
             )
-
-
-def _close_quietly(*resources) -> None:
-    """Close each resource that exists; a failed close changes nothing here."""
-    for resource in resources:
-        if resource is not None:
-            try:
-                resource.close()
-            except Exception:
-                pass
