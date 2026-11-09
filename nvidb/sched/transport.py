@@ -167,15 +167,7 @@ class SSHTransport(Transport):
                 kwargs["sock"] = proxy
             client.connect(**kwargs)
         except Exception as error:
-            try:
-                client.close()
-            except Exception:
-                pass
-            if proxy is not None:
-                try:
-                    proxy.close()
-                except Exception:
-                    pass
+            _close_quietly(client, proxy)
             raise TransportError(f"{self.name}: {type(error).__name__}: {error}") from error
 
         self._client = client
@@ -192,18 +184,8 @@ class SSHTransport(Transport):
         return self._connect_locked()
 
     def _close_locked(self) -> None:
-        if self._client is not None:
-            try:
-                self._client.close()
-            except Exception:
-                pass
-        self._client = None
-        if self._proxy is not None:
-            try:
-                self._proxy.close()
-            except Exception:
-                pass
-        self._proxy = None
+        _close_quietly(self._client, self._proxy)
+        self._client = self._proxy = None
 
     def close(self) -> None:
         with self._lock:
@@ -216,7 +198,7 @@ class SSHTransport(Transport):
         with self._lock:
             last_error: Optional[Exception] = None
             # One retry: a channel that died between ticks is routine, not fatal.
-            for attempt in range(2):
+            for _ in range(2):
                 try:
                     client = self._ensure_client()
                     stdin, stdout, stderr = client.exec_command(
@@ -239,3 +221,12 @@ class SSHTransport(Transport):
                 f"{self.name}: command failed: {type(last_error).__name__}: {last_error}"
             )
 
+
+def _close_quietly(*resources) -> None:
+    """Close each resource that exists; a failed close changes nothing here."""
+    for resource in resources:
+        if resource is not None:
+            try:
+                resource.close()
+            except Exception:
+                pass

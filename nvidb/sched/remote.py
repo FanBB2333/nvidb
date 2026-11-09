@@ -243,11 +243,10 @@ def forward(
     is what this process returns.
     """
     command = build_command(target, argv, script_text=script_text)
+    script = command.encode("utf-8")
     try:
-        if len(command.encode("utf-8")) > MAX_INLINE_COMMAND_BYTES:
-            return subprocess.run(
-                ssh_argv(target, "sh -s", tty=tty), input=command.encode("utf-8")
-            ).returncode
+        if len(script) > MAX_INLINE_COMMAND_BYTES:
+            return subprocess.run(ssh_argv(target, "sh -s", tty=tty), input=script).returncode
         return subprocess.call(ssh_argv(target, command, tty=tty))
     except FileNotFoundError:
         print("error: ssh not found on this machine", file=sys.stderr)
