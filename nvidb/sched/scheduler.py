@@ -382,13 +382,10 @@ class Scheduler:
     # --- backends ---------------------------------------------------------
 
     def _default_backend_factory(self, node: Node) -> NodeBackend:
-        servers = self.cfg.get("servers") or []
-        server = None
-        for candidate in servers:
-            if node_name_for_server(candidate) == node.name:
-                server = candidate
-                break
-
+        server = next(
+            (s for s in self.cfg.get("servers") or [] if node_name_for_server(s) == node.name),
+            None,
+        )
         if node.hostname in (None, "localhost", "127.0.0.1") and server is None:
             transport: Transport = LocalTransport(name=node.name)
         else:
@@ -513,11 +510,10 @@ class Scheduler:
         # One write per third of the TTL keeps the lease held with the same
         # margin while cutting the write traffic by an order of magnitude.
         now = time.monotonic()
-        if now - self._last_lease_renewal < self._lease_ttl() / 3:
+        ttl = self._lease_ttl()
+        if now - self._last_lease_renewal < ttl / 3:
             return
-        if not dbm.acquire_lock(
-            self.conn, TICK_LOCK, self.owner, self._lease_ttl()
-        ):
+        if not dbm.acquire_lock(self.conn, TICK_LOCK, self.owner, ttl):
             raise SchedulerLeaseLost("scheduler lease was lost during the tick")
         self._last_lease_renewal = now
 
@@ -1249,16 +1245,13 @@ class Scheduler:
                     updates["held_reason"] = None
                 dbm.update_job(self.conn, job_id, **updates)
                 if dependencies_changed:
-                    def fmt(ids):
-                        return ",".join(str(i) for i in ids) or "-"
-
                     dbm.add_event(
                         self.conn,
                         "job_dependencies",
                         job_id=job_id,
                         message=(
-                            f"after={fmt(resolved['depends_on'])} "
-                            f"after-any={fmt(resolved['depends_any'])}"
+                            f"after={_csv_text(resolved['depends_on']) or '-'} "
+                            f"after-any={_csv_text(resolved['depends_any']) or '-'}"
                         ),
                     )
                 if vram_changed:
@@ -1888,19 +1881,15 @@ class Scheduler:
         result.json is optional and the exit code is the authority, so a
         result that cannot be read is simply left out.
         """
-        state = "completed" if exit_code == 0 else "failed"
-        result = None
         try:
             result = backend.executor.read_result(job.run_dir)
         except TransportError:
-            pass
+            result = None
         self._renew_tick_lease()
-        detail = None
-        last_error = None
-        if state == "failed":
-            detail = self._failure_detail(backend, job)
-            last_error = _with_reason(f"exit code {exit_code}", detail)
-        return state, result, detail, last_error
+        if exit_code == 0:
+            return "completed", result, None, None
+        detail = self._failure_detail(backend, job)
+        return "failed", result, detail, _with_reason(f"exit code {exit_code}", detail)
 
     def _alert_job_failed(
         self,
