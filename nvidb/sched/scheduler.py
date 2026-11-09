@@ -545,17 +545,27 @@ class Scheduler:
         """
         with dbm.transaction(self.conn):
             job = dbm.get_job(self.conn, job_id)
-            lane = dbm.get_lane(self.conn, job.lane) if job and job.lane else None
-            holder = dbm.lock_holder(self.conn, TICK_LOCK)
-            owner = holder["owner"] if holder else None
-            if (job is not None and job.state == "pending" and lane and lane.runner
-                    and not any((job.run_dir, job.node, job.remote_pid,
-                                 job.remote_pgid, job.started_at))
-                    and (not owner or owner == dbm.get_meta(self.conn, UNSTAGED_EDIT_OWNER))):
+            if job is not None and self._unstaged_runner_job(job, UNSTAGED_EDIT_OWNER):
                 yield
                 return
         with self._operation_lease("job-edit"):
             yield
+
+    def _unstaged_runner_job(self, job: Job, owner_key: str) -> bool:
+        """True when `job` is pending runner work no node has been handed yet,
+        and the tick lease is free or held by the owner recorded under
+        `owner_key` - the one that rechecks such jobs before staging them.
+        Call it inside the transaction that acts on the answer.
+        """
+        if (job.state != "pending" or not job.lane or job.run_dir
+                or job.node or job.remote_pid or job.remote_pgid or job.started_at):
+            return False
+        lane = dbm.get_lane(self.conn, job.lane)
+        if lane is None or not lane.runner:
+            return False
+        holder = dbm.lock_holder(self.conn, TICK_LOCK)
+        owner = holder["owner"] if holder else None
+        return not owner or owner == dbm.get_meta(self.conn, owner_key)
 
     def set_node_ignored(self, name: str, ignored: bool) -> None:
         """Ignore or restore a node without racing an active scheduler tick."""
@@ -1505,15 +1515,7 @@ class Scheduler:
             job = dbm.get_job(self.conn, job_id)
             if job is None or job.is_terminal:
                 return False
-            if (job.state != "pending" or not job.lane or job.run_dir
-                    or job.node or job.remote_pid or job.remote_pgid or job.started_at):
-                return None
-            lane = dbm.get_lane(self.conn, job.lane)
-            if lane is None or not lane.runner:
-                return None
-            holder = dbm.lock_holder(self.conn, TICK_LOCK)
-            if (holder is not None and holder["owner"]
-                    and holder["owner"] != dbm.get_meta(self.conn, UNSTAGED_CANCEL_OWNER)):
+            if not self._unstaged_runner_job(job, UNSTAGED_CANCEL_OWNER):
                 return None
             self._mark_cancelled(job_id, reason)
             return True
