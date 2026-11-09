@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from .. import config
-from .model import TERMINAL_JOB_STATES, GpuState, Job, Lane, Node, utcnow
+from .model import TERMINAL_JOB_STATES, GpuState, Job, Lane, Node, join_ids, utcnow
 
 SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 15000
@@ -779,7 +779,7 @@ def ensure_lane(
         conn.execute(
             "INSERT INTO lanes(name, node, gpu_ids, created_at, updated_at) "
             "VALUES(?, ?, ?, ?, ?) ON CONFLICT(name) DO NOTHING",
-            (name, node, ",".join(str(int(i)) for i in gpu_ids), now, now),
+            (name, node, join_ids(gpu_ids), now, now),
         )
 
 
@@ -905,9 +905,9 @@ def insert_job(conn: sqlite3.Connection, **fields) -> int:
         "gpus": int(fields.get("gpus", 1)),
         "vram_mb": int(fields.get("vram_mb") or 0),
         "node_constraint": fields.get("node_constraint"),
-        "gpu_constraint": ",".join(str(int(x)) for x in (fields.get("gpu_constraint") or [])) or None,
-        "depends_on": ",".join(str(x) for x in (fields.get("depends_on") or [])) or None,
-        "depends_any": ",".join(str(x) for x in (fields.get("depends_any") or [])) or None,
+        "gpu_constraint": join_ids(fields.get("gpu_constraint")) or None,
+        "depends_on": join_ids(fields.get("depends_on")) or None,
+        "depends_any": join_ids(fields.get("depends_any")) or None,
         "max_runtime_s": fields.get("max_runtime_s"),
         "submitter": fields.get("submitter"),
         "tags": json.dumps(fields.get("tags") or [], ensure_ascii=False),
@@ -933,10 +933,10 @@ def update_job(conn: sqlite3.Connection, job_id: int, **fields) -> None:
     if not fields:
         return
     if isinstance(fields.get("gpu_ids"), (list, tuple)):
-        fields["gpu_ids"] = ",".join(str(x) for x in fields["gpu_ids"])
+        fields["gpu_ids"] = join_ids(fields["gpu_ids"])
     for key in ("gpu_constraint", "depends_on", "depends_any"):
         if isinstance(fields.get(key), (list, tuple)):
-            fields[key] = ",".join(str(x) for x in fields[key]) or None
+            fields[key] = join_ids(fields[key]) or None
     # Callers pass decoded values; a plain string is a result, not JSON text.
     if fields.get("result") is not None:
         fields["result"] = json.dumps(fields["result"], ensure_ascii=False)

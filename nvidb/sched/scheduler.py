@@ -41,6 +41,7 @@ from .model import (
     Node,
     age_seconds,
     format_mb,
+    join_ids,
     make_lane_name,
     parse_lane_name,
     parse_size_mb,
@@ -623,14 +624,14 @@ class Scheduler:
                 raise ValueError("--gpu-ids needs --node: GPU indices only mean something on one machine")
             negative = [index for index in pinned_gpus if index < 0]
             if negative:
-                raise ValueError(f"--gpu-ids cannot be negative: {_csv_text(negative)}")
+                raise ValueError(f"--gpu-ids cannot be negative: {join_ids(negative)}")
             repeated = sorted({index for index in pinned_gpus if pinned_gpus.count(index) > 1})
             if repeated:
-                raise ValueError(f"--gpu-ids repeats GPU {_csv_text(repeated)}")
+                raise ValueError(f"--gpu-ids repeats GPU {join_ids(repeated)}")
             if int(gpus) != len(pinned_gpus):
                 raise ValueError(
                     f"--gpus {int(gpus)} disagrees with --gpu-ids "
-                    f"{_csv_text(pinned_gpus)}, which names {len(pinned_gpus)}"
+                    f"{join_ids(pinned_gpus)}, which names {len(pinned_gpus)}"
                 )
         resolved_pool = self.resolve_pool(pool) if pool else None
         vram_mb = parse_size_mb(
@@ -736,17 +737,17 @@ class Scheduler:
             missing = [index for index in pinned if index not in present]
             if missing:
                 raise ValueError(
-                    f"{node_name} has no GPU {_csv_text(missing)}; "
-                    f"its GPUs are {_csv_text(present)}"
+                    f"{node_name} has no GPU {join_ids(missing)}; "
+                    f"its GPUs are {join_ids(present)}"
                 )
         allowed = self._gpu_allowlists.get(node_name)
         if allowed is not None:
             outside = [index for index in pinned if index not in allowed]
             if outside:
                 raise ValueError(
-                    f"GPU {_csv_text(outside)} on {node_name} is outside the "
+                    f"GPU {join_ids(outside)} on {node_name} is outside the "
                     f"node's gpu_ids allowlist; the queue may use "
-                    f"{_csv_text(sorted(allowed)) or 'none'}"
+                    f"{join_ids(sorted(allowed)) or 'none'}"
                 )
 
     # --- pools ------------------------------------------------------------
@@ -1250,8 +1251,8 @@ class Scheduler:
                         "job_dependencies",
                         job_id=job_id,
                         message=(
-                            f"after={_csv_text(resolved['depends_on']) or '-'} "
-                            f"after-any={_csv_text(resolved['depends_any']) or '-'}"
+                            f"after={join_ids(resolved['depends_on']) or '-'} "
+                            f"after-any={join_ids(resolved['depends_any']) or '-'}"
                         ),
                     )
                 if vram_changed:
@@ -2607,7 +2608,7 @@ class Scheduler:
             if outside:
                 # Same reasoning as a removed pool: the edit may be undone.
                 return (
-                    f"GPU {_csv_text(outside)} on {job.node_constraint} is outside "
+                    f"GPU {join_ids(outside)} on {job.node_constraint} is outside "
                     "the node's gpu_ids allowlist; restore it or cancel the job"
                 )
         return None
@@ -2961,7 +2962,7 @@ class Scheduler:
                     node=lane.node,
                     message=(
                         f"pid {entry.get('pid')} on GPU "
-                        f"{_csv_text(gpu_ids) or '-'} (lane {lane.name})"
+                        f"{join_ids(gpu_ids) or '-'} (lane {lane.name})"
                     ),
                     data={
                         "pid": entry.get("pid"),
@@ -3241,8 +3242,8 @@ class Scheduler:
             missing = [index for index in job.gpu_constraint if index not in present]
             if missing:
                 return (
-                    f"asks for GPU {_csv_text(missing)} on {node.name}, which has "
-                    f"no such GPU (has {_csv_text(sorted(present))})"
+                    f"asks for GPU {join_ids(missing)} on {node.name}, which has "
+                    f"no such GPU (has {join_ids(sorted(present))})"
                 )
             for index in job.gpu_constraint:
                 usable = max(0, present[index].mem_total_mb - headroom_mb)
@@ -3557,7 +3558,7 @@ class Scheduler:
                 "job_started",
                 job_id=job.id,
                 node=node.name,
-                message=f"pid {launched.pid} on GPU {_csv_text(job.gpu_ids) or '-'}",
+                message=f"pid {launched.pid} on GPU {join_ids(job.gpu_ids) or '-'}",
                 data={
                     "pid": launched.pid,
                     "gpu_ids": job.gpu_ids,
@@ -3691,10 +3692,6 @@ def _with_reason(message: str, detail: Optional[str]) -> str:
     a job row has room for; the whole tail goes to the alert."""
     lines = (detail or "").strip().splitlines()
     return f"{message}: {lines[-1][:200]}" if lines else message
-
-
-def _csv_text(indices) -> str:
-    return ",".join(str(int(index)) for index in indices)
 
 
 def _lane_job_gpus(lane: Optional[Lane], job: Job) -> List[int]:

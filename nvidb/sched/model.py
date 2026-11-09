@@ -149,6 +149,11 @@ def _csv_ints(value: Optional[str]) -> List[int]:
     return out
 
 
+def join_ids(values) -> str:
+    """Integer ids as the comma list `_csv_ints` reads back; "" for none."""
+    return ",".join(str(int(value)) for value in values or ())
+
+
 @dataclass
 class Job:
     """One queued unit of work."""
@@ -331,7 +336,7 @@ def requested_place(job: Dict[str, Any]) -> Optional[str]:
     or its pool."""
     if job.get("node_constraint"):
         if job.get("gpu_constraint"):
-            return f"{job['node_constraint']}:{','.join(str(i) for i in job['gpu_constraint'])}"
+            return f"{job['node_constraint']}:{join_ids(job['gpu_constraint'])}"
         return job["node_constraint"]
     if job.get("pool"):
         return f"pool:{job['pool']}"
@@ -349,7 +354,7 @@ def job_cells(job: Dict[str, Any]) -> Dict[str, str]:
     """The placement and outcome cells the CLI and TUI job tables share."""
     return {
         "NODE": job["node"] or requested_place(job) or "-",
-        "GPU": ",".join(str(i) for i in job["gpu_ids"]) or "-",
+        "GPU": join_ids(job["gpu_ids"]) or "-",
         "VRAM": format_mb(job["vram_mb"]) if job["vram_mb"] else "-",
         "USED": format_mb(job["gpu_mem_mb"]) if job.get("gpu_mem_mb") else "-",
         "TIME": format_duration(job.get("elapsed_s")),
@@ -365,7 +370,7 @@ def gpu_source_label(gpu: Dict[str, Any]) -> str:
 
 def make_lane_name(node: str, gpu_ids: Sequence[int]) -> str:
     """The stable name of a lane: `<node>:<gpu indices>`, e.g. `lab1:0`."""
-    return f"{node}:{','.join(str(int(index)) for index in gpu_ids)}"
+    return f"{node}:{join_ids(gpu_ids)}"
 
 
 def parse_lane_name(name: str) -> Tuple[str, List[int]]:

@@ -39,6 +39,7 @@ from .model import (
     format_mb,
     gpu_source_label,
     job_cells,
+    join_ids,
 )
 from .scheduler import Scheduler, SchedulerLeaseLost
 
@@ -165,10 +166,6 @@ def _table(
 def _short(text: Optional[str], limit: int = 60) -> str:
     text = " ".join((text or "").split())
     return fit_display(text, limit) if text else "-"
-
-
-def _csv(values: Sequence[Any]) -> str:
-    return ",".join(str(value) for value in values)
 
 
 def _clock(ts: Optional[str]) -> str:
@@ -450,10 +447,10 @@ def _render_job_detail(job: Job, *, logs: Optional[str] = None) -> str:
         f"  workdir     {job.workdir or '-'}",
         f"  request     gpus={job.gpus} vram={format_mb(job.vram_mb)}"
         + (f" node={job.node_constraint}" if job.node_constraint else "")
-        + (f" gpu_ids={_csv(job.gpu_constraint)}" if job.gpu_constraint else "")
+        + (f" gpu_ids={join_ids(job.gpu_constraint)}" if job.gpu_constraint else "")
         + (f" pool={job.pool}" if job.pool else "")
         + (f" priority={job.priority}" if job.priority else ""),
-        f"  placement   node={job.node or '-'} gpu={_csv(job.gpu_ids) or '-'} pid={job.remote_pid or '-'}"
+        f"  placement   node={job.node or '-'} gpu={join_ids(job.gpu_ids) or '-'} pid={job.remote_pid or '-'}"
         + (f" lane={job.lane}" if job.lane else ""),
         f"  vram used   {format_mb(job.gpu_mem_mb) if job.gpu_mem_mb else '-'}",
         f"  timing      created={job.created_at or '-'} started={job.started_at or '-'} finished={job.finished_at or '-'}",
@@ -473,10 +470,10 @@ def _render_job_detail(job: Job, *, logs: Optional[str] = None) -> str:
             f"repoint it with `nvidb job edit {job.id} --add-after ID`"
         )
     if job.depends_on:
-        lines.append(f"  depends_on  {_csv(job.depends_on)}")
+        lines.append(f"  depends_on  {join_ids(job.depends_on)}")
     if job.depends_any:
         lines.append(
-            f"  after_any   {_csv(job.depends_any)}"
+            f"  after_any   {join_ids(job.depends_any)}"
             "   (any outcome counts)"
         )
     if job.tags:
@@ -872,7 +869,7 @@ def _render_lane_detail(lane: Dict[str, Any]) -> str:
         runner = "no runner"
     lines = [
         f"LANE {lane['name']}  [{'paused' if lane['paused'] else lane['node_state']}]"
-        f"  node={lane['node']} gpu={_csv(lane['gpu_ids'])}"
+        f"  node={lane['node']} gpu={join_ids(lane['gpu_ids'])}"
         f"  {runner}"
         + (f"  concurrency={lane['concurrency']}" if lane["concurrency"] != 1 else "")
     ]
@@ -920,7 +917,7 @@ def _render_pools(pools: Sequence[Dict[str, Any]]) -> str:
                 rows.append([
                     member["node"],
                     member["state"],
-                    "all" if wanted is None else _csv(wanted),
+                    "all" if wanted is None else join_ids(wanted),
                     "-", "-", "-",
                 ])
             for gpu in member["gpus"]:
@@ -1263,7 +1260,7 @@ def cmd_submit(args) -> int:
         else:
             print(f"submitted job {job_id} ({job.display_state})")
             if job.node and job.state == "running":
-                print(f"  running on {job.node} GPU {_csv(job.gpu_ids) or '-'}")
+                print(f"  running on {job.node} GPU {join_ids(job.gpu_ids) or '-'}")
             elif job.lane:
                 queued = [
                     item.id
@@ -1272,7 +1269,7 @@ def cmd_submit(args) -> int:
                 position = queued.index(job_id) + 1 if job_id in queued else len(queued)
                 print(f"  queued in lane {job.lane} at #{position} of {len(queued)}")
             elif job.state == "pending" and job.gpu_constraint:
-                print(f"  waiting for GPU {_csv(job.gpu_constraint)} on {job.node_constraint}")
+                print(f"  waiting for GPU {join_ids(job.gpu_constraint)} on {job.node_constraint}")
             elif job.state == "pending" and job.pool:
                 print(f"  waiting in pool {job.pool}; it starts on the first member GPU that fits it")
             elif job.state == "pending":
@@ -1528,8 +1525,8 @@ def cmd_edit(args) -> int:
         if args.json:
             _print_json({"ok": True, "job": job.to_dict(), "tick": summary})
         else:
-            after = _csv(job.depends_on) or "-"
-            after_any = _csv(job.depends_any) or "-"
+            after = join_ids(job.depends_on) or "-"
+            after_any = join_ids(job.depends_any) or "-"
             print(
                 f"job {job.id} ({job.display_state}): "
                 f"vram={format_mb(job.vram_mb)} after={after} after-any={after_any}"

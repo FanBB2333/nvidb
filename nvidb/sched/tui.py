@@ -56,6 +56,7 @@ from .model import (
     format_mb,
     gpu_source_label,
     job_cells,
+    join_ids,
     requested_place,
 )
 from .scheduler import Scheduler
@@ -1350,7 +1351,7 @@ class QueueTUI:
         if job.get("lane") is None and job.get("node_constraint"):
             node = f" @{fit_display(job['node_constraint'], 8)}"
             if job.get("gpu_constraint"):
-                node += ":" + ",".join(str(index) for index in job["gpu_constraint"])
+                node += ":" + join_ids(job["gpu_constraint"])
         elif job.get("pool"):
             node = f" ∈{fit_display(job['pool'], 8)}"
         return (
@@ -1973,7 +1974,7 @@ class QueueTUI:
             used_style = used_style or "yellow"
         ids_text = ""
         if running_ids:
-            ids_text = "#" + ",".join(str(job_id) for job_id in running_ids)
+            ids_text = "#" + join_ids(running_ids)
             if display_width(ids_text) > 5:
                 ids_text = f"#{running_ids[0]}+{len(running_ids) - 1}"
         index_label = f"G{gpu['index']}"
@@ -2225,7 +2226,7 @@ class QueueTUI:
             gpu_ids = job.get("gpu_ids") or []
         place = str(node or ("CPU" if not job.get("gpus") else "Any GPU"))
         if gpu_ids:
-            place += " · GPU " + ",".join(str(index) for index in gpu_ids)
+            place += " · GPU " + join_ids(gpu_ids)
 
         if pending:
             position = ""
