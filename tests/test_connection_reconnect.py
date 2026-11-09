@@ -154,7 +154,7 @@ def client(monkeypatch):
         lambda *args, **kwargs: pytest.fail("a background reconnect must never prompt"),
     )
     remote = RemoteClient(
-        ServerInfo(host="10.0.0.42", port=22, username="alice", auth="key")
+        ServerInfo(host="192.0.2.42", port=22, username="alice", auth="key")
     )
     assert remote.connect(announce=False) is True
     return remote
@@ -283,7 +283,7 @@ def test_initial_failure_does_not_retry_again_during_first_sample(monkeypatch):
     _FakeSSHClient.reset()
     _FakeSSHClient.network_up = False
     monkeypatch.setattr("nvidb.connection.paramiko.SSHClient", _FakeSSHClient)
-    remote = RemoteClient(ServerInfo(host="10.0.0.42", port=22, username="alice", auth="key"))
+    remote = RemoteClient(ServerInfo(host="192.0.2.42", port=22, username="alice", auth="key"))
     assert remote.connect(allow_prompt=False, announce=False) is False
     assert _FakeSSHClient.connect_attempts == 1
     stats, info = remote.get_full_gpu_info()
@@ -316,5 +316,5 @@ def test_a_dropped_node_keeps_its_error_line_in_the_unified_view():
         for line in pool._get_unified_node_status_lines(raw_stats)
     ]
 
-    assert any("! training-node (100.64.0.42): Connection lost" in line for line in lines)
+    assert any("! training-node (198.51.100.42): Connection lost" in line for line in lines)
     assert not any("No GPU data available" in line for line in lines)

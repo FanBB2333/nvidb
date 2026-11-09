@@ -2836,16 +2836,7 @@ class NVClientPool:
 
         rows = [(title, colored(title, "cyan", attrs=["bold"]))]
 
-        def metric_row(
-            label,
-            key,
-            formatter,
-            maximum,
-            color,
-            samples,
-            *,
-            minimum=0,
-        ):
+        def metric_row(label, key, formatter, maximum, color, samples, *, minimum=0):
             values = [sample.get(key) for sample in samples]
             known = [float(value) for value in values if value is not None]
             if not known:
@@ -2877,73 +2868,23 @@ class NVClientPool:
             )
             return plain, styled
 
+        whole_percent = "{:.0f}%".format
+        tenth_percent = "{:.1f}%".format
         if include_gpu:
-            rows.extend(
-                [
-                    metric_row(
-                        "GPU U",
-                        "utilization",
-                        lambda value: f"{value:.0f}%",
-                        100,
-                        "green",
-                        gpu_history,
-                    ),
-                    metric_row(
-                        "GPU M",
-                        "memory",
-                        lambda value: f"{value:.0f}%",
-                        100,
-                        "cyan",
-                        gpu_history,
-                    ),
-                    metric_row(
-                        "GPU T",
-                        "temperature",
-                        lambda value: f"{value:.0f}C",
-                        100,
-                        "red",
-                        gpu_history,
-                        minimum=20,
-                    ),
-                ]
-            )
-
-        rows.extend(
-            [
+            rows += [
+                metric_row("GPU U", "utilization", whole_percent, 100, "green", gpu_history),
+                metric_row("GPU M", "memory", whole_percent, 100, "cyan", gpu_history),
                 metric_row(
-                    "CPU",
-                    "cpu_percent",
-                    lambda value: f"{value:.1f}%",
-                    100,
-                    "magenta",
-                    history,
-                ),
-                metric_row(
-                    "VRAM",
-                    "gpu_vram_percent",
-                    lambda value: f"{value:.1f}%",
-                    100,
-                    "blue",
-                    history,
-                ),
-                metric_row(
-                    "RAM",
-                    "mem_percent",
-                    lambda value: f"{value:.1f}%",
-                    100,
-                    "yellow",
-                    history,
-                ),
-                metric_row(
-                    "RSS",
-                    "rss_kb",
-                    self._format_memory_kb,
-                    1,
-                    "light_grey",
-                    history,
+                    "GPU T", "temperature", "{:.0f}C".format, 100, "red", gpu_history,
+                    minimum=20,
                 ),
             ]
-        )
+        rows += [
+            metric_row("CPU", "cpu_percent", tenth_percent, 100, "magenta", history),
+            metric_row("VRAM", "gpu_vram_percent", tenth_percent, 100, "blue", history),
+            metric_row("RAM", "mem_percent", tenth_percent, 100, "yellow", history),
+            metric_row("RSS", "rss_kb", self._format_memory_kb, 1, "light_grey", history),
+        ]
         return rows
 
     def _format_unified_process_details(
