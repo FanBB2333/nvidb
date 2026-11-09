@@ -1145,8 +1145,8 @@ def _metric_figure(node_df, metric_key, spec, gpu_label_map, pal, snapshot_ts=No
     fig = go.Figure()
     use_gl = len(long_df) > 4000
     trace_cls = go.Scattergl if use_gl else go.Scatter
+    # _downsample_per_gpu already left each GPU's rows in timestamp order.
     for i, (gpu_id, g) in enumerate(long_df.groupby("gpu_id", sort=True)):
-        g = g.sort_values("timestamp")
         fig.add_trace(
             trace_cls(
                 x=g["timestamp"],
@@ -1198,13 +1198,14 @@ def _session_kpis(info):
 
 def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal):
     """One node's card: metric charts, user shares and the snapshot table."""
+    node_rows = df[df["node"] == node]
     node_df = parsed[parsed["node"] == node]
     node_snapshot = snapshot[snapshot["node"] == node]
     node_table = _build_log_snapshot_table(node_snapshot)
 
     gpu_ids = sorted({int(g) for g in node_df["gpu_id"].dropna().unique()})
     gpu_names = {}
-    name_source = node_snapshot if not node_snapshot.empty else df[df["node"] == node]
+    name_source = node_snapshot if not node_snapshot.empty else node_rows
     for _, r in name_source[["gpu_id", "name"]].dropna().drop_duplicates().iterrows():
         gid = int(r["gpu_id"])
         nm = _strip_gpu_name(r["name"])
@@ -1234,7 +1235,7 @@ def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal
     else:
         section.append(html.Div("No chart data (pick metrics above).", className="nv-caption", style={"margin": "8px 0"}))
 
-    share_fig = _time_share_fig(_user_time_share_df(df[df["node"] == node]), pal)
+    share_fig = _time_share_fig(_user_time_share_df(node_rows), pal)
     vram_fig = _user_vram_fig(_user_memory_from_df(node_snapshot), pal, title="User VRAM @ snapshot")
     aux = [g for g in (
         dcc.Graph(figure=share_fig, config=_GRAPH_CONFIG) if share_fig else None,
@@ -1513,16 +1514,10 @@ def create_app(*, db_path=None, include_remote=False):
         if query:
             q = str(query).strip().lower()
             records = [r for r in records if q in json.dumps(r, default=str).lower()]
-        selected = []
-        target = stored_session
-        if target is None and records:
-            target = records[0]["id"]  # newest first
-        for i, r in enumerate(records):
-            if target is not None and r["id"] == int(target):
-                selected = [i]
-                break
-        if not selected and records:
-            selected = [0]
+        # Keep the stored session selected, else the newest (first) row.
+        selected = [0] if records else []
+        if stored_session is not None:
+            selected = next(([i] for i, r in enumerate(records) if r["id"] == int(stored_session)), selected)
         return records, selected
 
     @app.callback(
@@ -1543,11 +1538,9 @@ def create_app(*, db_path=None, include_remote=False):
             return no_update, no_update, no_update, no_update
 
         df = _session_logs_df(db_path, session_id)
-        nodes = _node_names(df) if not df.empty else []
-        ts_count = int(df["timestamp"].dropna().nunique()) if not df.empty else 0
         body = html.Div(
             [
-                _logs_controls(session_id, nodes, ts_count),
+                _logs_controls(session_id, _node_names(df), int(df["timestamp"].nunique())),
                 dcc.Loading(html.Div(id="session-body"), type="dot", color=ACCENT),
             ]
         )
