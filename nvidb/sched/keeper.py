@@ -275,14 +275,15 @@ def install(
     nvidb_config.write_text_atomic(manager_file(), f"{manager_name}\n", mode=0o600)
 
     unit = systemd_unit_path()
+    plist = launchd_unit_path()
     if manager_name == "launchd":
         nvidb_config.write_text_atomic(
-            launchd_unit_path(),
+            plist,
             render_launchd_unit(nvidb_bin=resolved, interval=interval),
             mode=0o644,
         )
-    elif previous_manager == "launchd" and launchd_unit_path().exists():
-        launchd_unit_path().unlink()
+    elif previous_manager == "launchd" and plist.exists():
+        plist.unlink()
     if manager_name == "systemd":
         nvidb_config.write_text_atomic(
             unit,
