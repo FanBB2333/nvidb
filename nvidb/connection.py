@@ -3649,18 +3649,15 @@ class NVClientPool:
                 )
 
         with self._unified_history_lock:
-            for key, sample in gpu_samples:
-                history = self._unified_gpu_history.setdefault(
-                    key,
-                    deque(maxlen=self._HISTORY_SAMPLES),
-                )
-                history.append(sample)
-            for key, sample in process_samples:
-                history = self._unified_process_history.setdefault(
-                    key,
-                    deque(maxlen=self._HISTORY_SAMPLES),
-                )
-                history.append(sample)
+            for store, samples in (
+                (self._unified_gpu_history, gpu_samples),
+                (self._unified_process_history, process_samples),
+            ):
+                for key, sample in samples:
+                    history = store.get(key)
+                    if history is None:
+                        history = store[key] = deque(maxlen=self._HISTORY_SAMPLES)
+                    history.append(sample)
 
             # PID churn should not grow a long-running TUI without bound. Keep
             # exited-process history around for an hour so a just-finished job
@@ -3682,9 +3679,7 @@ class NVClientPool:
     def _get_unified_process_history(self, selected_row, process):
         key = self._unified_process_history_key(selected_row, process)
         with self._unified_history_lock:
-            return list(
-                self._unified_process_history.get(key, ())
-            )
+            return list(self._unified_process_history.get(key, ()))
 
     @staticmethod
     def _sparkline(values, *, minimum, maximum, width):
