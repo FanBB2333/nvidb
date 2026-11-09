@@ -1758,11 +1758,14 @@ class NVClientPool:
             return stats, system_info, {}, {}
 
         # Compact rx/tx display, cut to the column width limit.
-        stats['rx'] = [format_bandwidth(*extract_value_and_unit(value))[:11] for value in stats['rx_util']]
-        stats['tx'] = [format_bandwidth(*extract_value_and_unit(value))[:11] for value in stats['tx_util']]
+        for column in ('rx', 'tx'):
+            stats[column] = [format_bandwidth(*extract_value_and_unit(value))[:11] for value in stats[f'{column}_util']]
         self._add_pcie_link_columns(stats)
         stats['power'] = [_power_cell(row) for _, row in stats.iterrows()]
-        stats['memory[used/total]'] = [f"{'/'.join(extract_numbers(row['used']))}/{'/'.join(extract_numbers(row['total']))}" for _, row in stats.iterrows()]
+        stats['memory[used/total]'] = [
+            f"{'/'.join(extract_numbers(used))}/{'/'.join(extract_numbers(total))}"
+            for used, total in zip(stats['used'], stats['total'])
+        ]
 
         # Add process information as a column (batch pid->user lookup to avoid per-process SSH calls)
         process_list = []
@@ -1823,7 +1826,7 @@ class NVClientPool:
                     process_list.append("-")
         except Exception as e:
             logging.warning(f"Failed to get process info: {e}")
-            process_list = ["-" for _ in range(len(stats))]
+            process_list = ["-"] * len(stats)
             user_summary_for_client = {}
             per_gpu_process_details = {}
 
@@ -1928,6 +1931,7 @@ class NVClientPool:
             )
 
             system_info_header = ""
+            advanced_supported = system_info.get("advanced_supported") is True
             if system_info:
                 source_display = with_detail(
                     system_info.get("data_source", "N/A"),
@@ -1939,7 +1943,7 @@ class NVClientPool:
                 advanced_display = ""
                 adv_source = system_info.get("advanced_source")
                 if adv_source:
-                    if system_info.get("advanced_supported") is True:
+                    if advanced_supported:
                         advanced_display = " · Advanced " + with_detail(
                             adv_source, system_info.get("advanced_source_detail")
                         )
@@ -1959,7 +1963,6 @@ class NVClientPool:
                 )
 
             advanced_block = ""
-            advanced_supported = system_info.get("advanced_supported") is True
             advanced_df = system_info.get("advanced_metrics")
             if advanced_supported and isinstance(advanced_df, pd.DataFrame) and not advanced_df.empty:
                 try:
