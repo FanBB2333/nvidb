@@ -2372,8 +2372,7 @@ class Scheduler:
                 # on the process group first and fall back to the pid itself.
                 job_id = pid_to_job.get(pid)
                 if job_id is None:
-                    pgid = probe.process_groups.get(pid)
-                    job_id = pgid_to_job.get(pgid) if pgid is not None else None
+                    job_id = pgid_to_job.get(probe.process_groups.get(pid))
                 process_rows.append(
                     GpuProcess(
                         pid=int(pid or 0),
@@ -2382,7 +2381,7 @@ class Scheduler:
                         username=process.get("username"),
                         kind=process.get("type"),
                         job_id=job_id,
-                        job_name=job_names.get(job_id) if job_id else None,
+                        job_name=job_names.get(job_id),
                     ).to_dict()
                 )
                 if job_id is None:
@@ -2971,8 +2970,7 @@ class Scheduler:
                     node=lane.node,
                     message=(
                         f"pid {entry.get('pid')} on GPU "
-                        f"{','.join(str(i) for i in gpu_ids) or '-'} "
-                        f"(lane {lane.name})"
+                        f"{_csv_text(gpu_ids) or '-'} (lane {lane.name})"
                     ),
                     data={
                         "pid": entry.get("pid"),
@@ -3568,10 +3566,7 @@ class Scheduler:
                 "job_started",
                 job_id=job.id,
                 node=node.name,
-                message=(
-                    f"pid {launched.pid} on GPU "
-                    f"{','.join(str(i) for i in job.gpu_ids) or '-'}"
-                ),
+                message=f"pid {launched.pid} on GPU {_csv_text(job.gpu_ids) or '-'}",
                 data={
                     "pid": launched.pid,
                     "gpu_ids": job.gpu_ids,
