@@ -203,12 +203,12 @@ def _parse_meminfo_kb(text):
     """`/proc/meminfo` lines as {field: kB}."""
     mem_info = {}
     for line in text.strip().split("\n"):
-        if ":" in line:
-            key, value = line.split(":", 1)
-            # Extract numeric value (in kB)
-            value = value.strip().split()[0]
+        key, sep, value = line.partition(":")
+        fields = value.split()
+        # A `Key:` line with no value is skipped, not fatal to the whole read.
+        if sep and fields:
             try:
-                mem_info[key.strip()] = int(value)
+                mem_info[key.strip()] = int(fields[0])
             except ValueError:
                 pass
     return mem_info

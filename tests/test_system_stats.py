@@ -86,3 +86,8 @@ def test_local_macos_cpu_percent_reads_mach_counters_instead_of_top(monkeypatch)
 def test_mach_cpu_ticks_are_readable():
     busy, total = connection._darwin_cpu_ticks()
     assert 0 <= busy <= total and total > 0
+
+
+def test_meminfo_skips_a_key_with_no_value():
+    text = "MemTotal:  1000 kB\nHugetlb:\nMemAvailable:  400 kB\n"
+    assert connection._parse_meminfo_kb(text) == {"MemTotal": 1000, "MemAvailable": 400}
