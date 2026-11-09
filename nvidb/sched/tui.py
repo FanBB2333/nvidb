@@ -1861,13 +1861,10 @@ class QueueTUI:
             if line is not None:
                 return [line]
         line = self._node_one_line(head, cells, tail, width, highlight=selected)
-        if line is not None:
-            block = [line]
-            if ext:
-                block.append(self._compose([("    ", None), *ext], width))
-            return block
-        block = [self._node_header_line(head, tail, width, highlight=selected)]
-        block.extend(self._gpu_grid_lines(node, width))
+        block = [line] if line is not None else [
+            self._node_header_line(head, tail, width, highlight=selected),
+            *self._gpu_grid_lines(node, width),
+        ]
         if ext:
             block.append(self._compose([("    ", None), *ext], width))
         return block
@@ -2113,16 +2110,12 @@ class QueueTUI:
             (pad_display(fit_display(gpu["name"] or "-", name_width), name_width + 1), None),
             (temp_text + " ", temp_style),
             (util_text + " ", util_style),
+            # One continuous line - heavy where memory is spoken for, dim where
+            # it is free - instead of a stack of block glyphs.
+            *self._memory_bar(gpu, bar_width),
+            (" ", "bright_black"),
+            (f"free {format_mb(gpu['free_mb']):>6}", free_style),
         ]
-        # One continuous line - heavy where memory is spoken for, dim where
-        # it is free - instead of a stack of block glyphs.
-        segments.extend(self._memory_bar(gpu, bar_width))
-        segments.extend(
-            (
-                (" ", "bright_black"),
-                (f"free {format_mb(gpu['free_mb']):>6}", free_style),
-            )
-        )
         # Whole-card occupancy: what is actually on the GPU matters even when
         # none of it came from this queue.
         if width >= 120:
@@ -2145,48 +2138,33 @@ class QueueTUI:
     def _gpu_process_lines(self, gpu: Dict[str, Any], width: int) -> List[str]:
         """Name every process on the card, managed and unmanaged, so a full
         GPU explains itself."""
-        processes = gpu.get("processes") or []
-        if gpu.get("attribution") == "blind":
-            lines = [
-                self._style(
-                    fit_display(
-                        f"        · ~{format_mb(gpu['external_mem_mb'])} of "
-                        f"{format_mb(gpu['mem_used_mb'])} in use, this driver "
-                        "reports no per-process memory",
-                        width,
-                    ),
-                    "yellow",
-                )
-            ]
-            for process in processes:
-                entry = GpuProcess.from_dict(process)
-                lines.append(
-                    self._compose(
-                        [
-                            (f"        · pid {entry.pid}  ", "bright_black"),
-                            (pad_display(fit_display(entry.name or '-', 26), 26) + "  ", None),
-                            (entry.owner if entry.managed else "unmanaged",
-                             "cyan" if entry.managed else "yellow"),
-                        ],
-                        width,
-                    )
-                )
-            return lines
+        blind = gpu.get("attribution") == "blind"
         lines = []
-        for process in processes:
-            entry = GpuProcess.from_dict(process)
-            owner = entry.owner if entry.managed else "unmanaged"
-            lines.append(
-                self._compose(
-                    [
-                        (f"        · {format_mb(entry.mem_mb):>6}  ", "bright_black"),
-                        (pad_display(fit_display(entry.name or str(entry.pid), 26), 26) + "  ", None),
-                        (pad_display(fit_display(entry.username or '-', 10), 10) + "  ", "bright_black"),
-                        (owner, "cyan" if entry.managed else "yellow"),
-                    ],
+        if blind:
+            lines.append(self._style(
+                fit_display(
+                    f"        · ~{format_mb(gpu['external_mem_mb'])} of "
+                    f"{format_mb(gpu['mem_used_mb'])} in use, this driver "
+                    "reports no per-process memory",
                     width,
-                )
-            )
+                ),
+                "yellow",
+            ))
+        for process in gpu.get("processes") or []:
+            entry = GpuProcess.from_dict(process)
+            if blind:
+                columns = [
+                    (f"        · pid {entry.pid}  ", "bright_black"),
+                    (pad_display(fit_display(entry.name or '-', 26), 26) + "  ", None),
+                ]
+            else:
+                columns = [
+                    (f"        · {format_mb(entry.mem_mb):>6}  ", "bright_black"),
+                    (pad_display(fit_display(entry.name or str(entry.pid), 26), 26) + "  ", None),
+                    (pad_display(fit_display(entry.username or '-', 10), 10) + "  ", "bright_black"),
+                ]
+            owner = entry.owner if entry.managed else "unmanaged"
+            lines.append(self._compose([*columns, (owner, "cyan" if entry.managed else "yellow")], width))
         return lines
 
     @staticmethod
@@ -2925,16 +2903,11 @@ class QueueTUI:
             for row, position in self._node_line_targets.items()
             if row in row_map
         }
-        self._node_gpu_regions = [
-            (row_map[row], start_col, end_col, target)
-            for row, start_col, end_col, target in self._node_gpu_regions
-            if row in row_map
-        ]
-        self._node_header_regions = [
-            (row_map[row], start_col, end_col, target)
-            for row, start_col, end_col, target in self._node_header_regions
-            if row in row_map
-        ]
+        def remap(regions):
+            return [(row_map[row], *rest) for row, *rest in regions if row in row_map]
+
+        self._node_gpu_regions = remap(self._node_gpu_regions)
+        self._node_header_regions = remap(self._node_header_regions)
         return visible
 
     def render(self, state: Dict[str, Any]) -> str:
@@ -3474,11 +3447,11 @@ class QueueTUI:
             return True
         row = event.row - 1
         column = event.column - 1
-        target = None
-        for region_row, start, end, region_target in self._click_regions:
-            if region_row == row and start <= column <= end:
-                target = region_target
-                break
+        target = next(
+            (region_target for region_row, start, end, region_target in self._click_regions
+             if region_row == row and start <= column <= end),
+            None,
+        )
         inside_content = (
             not self._panel_framed
             or 2 <= column < (self.term.width or 100) - 2
