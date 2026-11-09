@@ -53,7 +53,7 @@ def _pool():
         ),
         SimpleNamespace(
             description="training-node",
-            host="100.64.0.42",
+            host="198.51.100.42",
             port=22,
         ),
     ]
@@ -144,7 +144,7 @@ def test_unified_table_adds_node_and_hostname_and_uses_summary_columns():
     assert list(table.columns) == list(pool.UNIFIED_TABLE_COLUMNS)
     assert table["Node"].tolist() == ["Local", "training-node", "training-node"]
     assert table.loc[0, "Hostname"]
-    assert table.loc[1:, "Hostname"].tolist() == ["100.64.0.42", "100.64.0.42"]
+    assert table.loc[1:, "Hostname"].tolist() == ["198.51.100.42", "198.51.100.42"]
     assert table.loc[1, "rx"] == "1 KB/s"
     assert table.loc[1, "tx"] == "2 KB/s"
     assert "mem_util" not in table.columns
@@ -176,7 +176,7 @@ def test_unified_table_keeps_identity_and_core_metrics_on_narrow_terminals(monke
     assert "Util" in rendered
     assert "VRAM U/T MiB" in rendered
     assert "train" in rendered
-    assert "100.64.0.42" in rendered
+    assert "198.51.100.42" in rendered
     assert "Processes" not in rendered
 
 
@@ -202,7 +202,7 @@ def test_grouped_unified_table_uses_node_bands_instead_of_node_columns(monkeypat
     lines = pool._render_unified_gpu_lines(raw_stats, last_update_time=1)
     rendered = _without_ansi("\n".join(lines))
 
-    assert "training-node (100.64.0.42) · 2 GPUs · free 1 · avg 38%" in rendered
+    assert "training-node (198.51.100.42) · 2 GPUs · free 1 · avg 38%" in rendered
     assert "VRAM 23/96G" in rendered
     # Node identity moved into the band, freeing the columns for GPU metrics.
     assert "Hostname/IP" not in rendered
@@ -216,7 +216,7 @@ def test_grouped_unified_table_uses_node_bands_instead_of_node_columns(monkeypat
     pool.unified_sort_mode = "utilization"
     flat = _without_ansi("\n".join(pool._render_unified_gpu_lines(raw_stats, last_update_time=1)))
     assert "Hostname/IP" in flat
-    assert "training-node (100.64.0.42) · 2 GPUs" not in flat
+    assert "training-node (198.51.100.42) · 2 GPUs" not in flat
 
 
 def test_node_band_uses_a_dim_rule_instead_of_a_background_block(monkeypatch):
@@ -225,10 +225,10 @@ def test_node_band_uses_a_dim_rule_instead_of_a_background_block(monkeypatch):
     monkeypatch.delenv("ANSI_COLORS_DISABLED", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
 
-    band = pool._format_section_band("training-node (10.0.0.1)", "2 GPUs | free 1", 60)
+    band = pool._format_section_band("training-node (192.0.2.1)", "2 GPUs | free 1", 60)
 
     assert len(_without_ansi(band)) == 60
-    assert _without_ansi(band).startswith("training-node (10.0.0.1) · 2 GPUs | free 1 ───")
+    assert _without_ansi(band).startswith("training-node (192.0.2.1) · 2 GPUs | free 1 ───")
     assert "\x1b[36m" in band  # cyan node name
     assert "\x1b[2m" in band  # dim separator and rule
     assert "on_blue" not in band and "\x1b[44m" not in band
@@ -284,9 +284,9 @@ def test_unified_view_reports_nodes_without_gpu_rows():
 
     assert "Nodes with GPU 1/2" in rendered
     assert "1 node error(s)" in rendered
-    assert "training-node (100.64.0.42)" in rendered
+    assert "training-node (198.51.100.42)" in rendered
     pool.unified_filter_mode = "errors"
-    assert "! training-node (100.64.0.42): Connection timed out" in "\n".join(
+    assert "! training-node (198.51.100.42): Connection timed out" in "\n".join(
         pool._render_unified_gpu_lines(raw_stats, last_update_time=1)
     )
 
@@ -298,17 +298,17 @@ def test_unified_capacity_summary_and_sort_modes(monkeypatch):
             {
                 **_gpu_row(0, "busy", "90 %", "20000/24576"),
                 "Node": "node-a",
-                "Hostname": "10.0.0.1",
+                "Hostname": "192.0.2.1",
             },
             {
                 **_gpu_row(0, "small-free", "0 %", "0/24576"),
                 "Node": "node-b",
-                "Hostname": "10.0.0.2",
+                "Hostname": "192.0.2.2",
             },
             {
                 **_gpu_row(0, "large-free", "0 %", "4/49140"),
                 "Node": "node-c",
-                "Hostname": "10.0.0.3",
+                "Hostname": "192.0.2.3",
             },
         ]
     )
@@ -545,7 +545,7 @@ def test_unified_selected_gpu_process_details(monkeypatch):
     rendered = "\n".join(pool._render_unified_gpu_lines(raw_stats, last_update_time=1))
 
     assert (
-        "Processes | 2 active | training-node (100.64.0.42) | GPU 0"
+        "Processes | 2 active | training-node (198.51.100.42) | GPU 0"
         in rendered
     )
     assert "PID" in rendered
@@ -632,7 +632,7 @@ def test_process_details_are_only_collected_while_the_panel_is_open():
 
     class FakeClient:
         description = "training-node"
-        host = "100.64.0.42"
+        host = "198.51.100.42"
         port = 22
 
         def get_full_gpu_info(self):
@@ -694,7 +694,7 @@ def test_gpu_users_stay_on_their_gpu_when_the_driver_skips_one():
 
     class FakeClient:
         description = "training-node"
-        host = "100.64.0.42"
+        host = "198.51.100.42"
         port = 22
 
         def get_full_gpu_info(self):
@@ -876,9 +876,9 @@ def test_detailed_view_uses_readable_cards_on_narrow_terminals(monkeypatch):
     assert "Focus GPU/node · Detailed · GPUs 3" in rendered
     assert len(content_lines) == 12
     assert all(len(_without_ansi(line)) == 80 for line in detailed_lines)
-    assert "training-node (100.64.0.42) -- 2 GPUs" not in _without_ansi(rendered)
+    assert "training-node (198.51.100.42) -- 2 GPUs" not in _without_ansi(rendered)
     assert "training-node GPU 0 [BUSY]" in rendered
-    assert "100.64.0.42" in rendered
+    assert "198.51.100.42" in rendered
     assert "Model RTX 6000 Ada" in rendered
     assert "Util 75%" in rendered
     assert "VRAM 24000/49140 MiB" in rendered
@@ -918,7 +918,7 @@ def test_detailed_view_colors_status_without_breaking_alignment(monkeypatch):
         ]
     )
     table["Node"] = "training-node"
-    table["Hostname"] = "100.64.0.42"
+    table["Hostname"] = "198.51.100.42"
     monkeypatch.setattr(os, "get_terminal_size", lambda: os.terminal_size((80, 30)))
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.delenv("ANSI_COLORS_DISABLED", raising=False)
@@ -1013,7 +1013,7 @@ def test_detailed_cards_stay_aligned_with_progress_bars_on_wide_terminals(monkey
         ]
     )
     table["Node"] = "training-node"
-    table["Hostname"] = "100.64.0.42"
+    table["Hostname"] = "198.51.100.42"
     monkeypatch.setattr(os, "get_terminal_size", lambda: os.terminal_size((140, 40)))
 
     rendered = pool._format_unified_detailed_table(table, selected_row=0)
@@ -1041,7 +1041,7 @@ def test_unsupported_nodes_are_hidden_until_toggled(monkeypatch):
     pool = _pool()
     pool.display_mode = pool.DISPLAY_MODE_UNIFIED
     pool.pool.append(
-        SimpleNamespace(description="cpu-node", host="10.0.0.3", port=22)
+        SimpleNamespace(description="cpu-node", host="192.0.2.3", port=22)
     )
     raw_stats = {
         0: (pd.DataFrame(), {"data_source": "unsupported", "unsupported": True}),
@@ -1165,7 +1165,7 @@ def test_default_expansion_skips_nodes_without_gpus():
     assert pool.expanded_servers == {1}
 
     # Every GPU-bearing node opens expanded, not just the first one.
-    pool.pool.append(SimpleNamespace(description="third-node", host="10.0.0.3", port=22))
+    pool.pool.append(SimpleNamespace(description="third-node", host="192.0.2.3", port=22))
     raw_stats[2] = (
         pd.DataFrame([_gpu_row(0, "RTX 4090", "10 %", "1024/24576")]),
         {},
@@ -1505,7 +1505,7 @@ def _many_server_pool(count, *, expanded=(), selected=0):
     while len(pool.pool) < count:
         pool.pool.append(
             SimpleNamespace(
-                description=f"node-{len(pool.pool)}", host="10.0.0.9", port=22
+                description=f"node-{len(pool.pool)}", host="192.0.2.9", port=22
             )
         )
     pool.expanded_servers = set(expanded)
@@ -1694,7 +1694,7 @@ def test_detailed_process_pane_shows_the_whole_command_wrapped(monkeypatch):
 
     assert "training-node GPU 0 [HIGH]" in rendered
     assert (
-        "Processes | 1 active | training-node (100.64.0.42) | GPU 0"
+        "Processes | 1 active | training-node (198.51.100.42) | GPU 0"
         in rendered
     )
     assert "VRAM 23,000 MiB" in rendered
@@ -1712,7 +1712,7 @@ def test_process_pane_border_measures_wide_node_names(monkeypatch, width):
     pool = _pool()
     pool.pool[1].description = "训练节点"
     row = dict(_gpu_row(0, "GPU", "10 %", "1/24 GiB"),
-               Node="训练节点", Hostname="100.64.0.42")
+               Node="训练节点", Hostname="198.51.100.42")
     monkeypatch.setattr(os, "get_terminal_size", lambda: os.terminal_size((width, 30)))
 
     rendered = pool._format_unified_process_details(_focus_raw_stats("python train.py"), row)
@@ -2360,7 +2360,7 @@ def test_process_signals_require_confirmation_and_target_the_selected_host():
 
     class SignalClient:
         description = "training-node"
-        host = "100.64.0.42"
+        host = "198.51.100.42"
         port = 22
         status = 0
 

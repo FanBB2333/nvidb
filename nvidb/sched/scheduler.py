@@ -2535,9 +2535,7 @@ class Scheduler:
             for node in nodes:
                 cpu_slots[node.name] = max(0, max_cpu_jobs - running_cpu.get(node.name, 0))
 
-        budgets: Dict[str, List[GpuBudget]] = {}
-        for node in nodes:
-            budgets[node.name] = self._gpu_budgets(node)
+        budgets = {node.name: self._gpu_budgets(node) for node in nodes}
 
         # Lanes are an explicit order a person wrote down, so they are placed
         # before the opportunistic pool competes for the same budget.
@@ -2582,22 +2580,18 @@ class Scheduler:
                     # started. Do not try a second node in that uncertain case.
                     launch_errors.append((node_name, str(error)))
                     summary["errors"].append({"job": job.id, "error": str(error)})
-                    # The durable intent still owns this placement even when
-                    # its launch acknowledgement was lost.
-                    if job.gpus <= 0 and node_name in cpu_slots:
-                        cpu_slots[node_name] = max(0, cpu_slots[node_name] - 1)
-                    _charge_budgets(budgets[node_name], gpu_ids, job.vram_mb)
-                    self._renew_tick_lease()
-                    break
-
-                launched = True
+                else:
+                    launched = True
                 self._renew_tick_lease()
+                # The durable intent owns this placement even when its launch
+                # acknowledgement was lost, so it is charged either way.
                 if job.gpus <= 0 and node_name in cpu_slots:
                     cpu_slots[node_name] = max(0, cpu_slots[node_name] - 1)
                 _charge_budgets(budgets[node_name], gpu_ids, job.vram_mb)
-                summary["dispatched"].append(
-                    {"id": job.id, "node": node_name, "gpu_ids": gpu_ids}
-                )
+                if launched:
+                    summary["dispatched"].append(
+                        {"id": job.id, "node": node_name, "gpu_ids": gpu_ids}
+                    )
                 break
 
             if not launched and launch_errors:

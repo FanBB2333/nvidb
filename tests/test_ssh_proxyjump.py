@@ -20,7 +20,7 @@ from nvidb.test import run as cli_run
 def test_proxyjump_command_uses_openssh_stdio_forward():
     command = _proxy_command_args(
         "login-a,alice@login-b:2222",
-        "10.0.0.42",
+        "192.0.2.42",
         2200,
         ssh_executable="/usr/bin/ssh",
         connect_timeout=7.2,
@@ -38,7 +38,7 @@ def test_proxyjump_command_uses_openssh_stdio_forward():
         "-o",
         "ConnectTimeout=8",
         "-W",
-        "10.0.0.42:2200",
+        "192.0.2.42:2200",
         "-J",
         "login-a",
         "-p",
@@ -81,7 +81,7 @@ def _open_proxy_socket_running(monkeypatch, argv):
     monkeypatch.setattr(
         ssh_proxy, "_proxy_command_args", lambda *args, **kwargs: argv
     )
-    return ssh_proxy.open_proxyjump_socket("jump", "10.0.0.42")
+    return ssh_proxy.open_proxyjump_socket("jump", "192.0.2.42")
 
 
 def test_proxy_socket_is_a_real_socket_wired_to_the_command(monkeypatch):
@@ -161,7 +161,7 @@ def test_scheduler_transport_passes_proxy_socket_and_closes_it(monkeypatch):
         lambda *args, **kwargs: proxy,
     )
     transport = SSHTransport(
-        "10.0.0.42",
+        "192.0.2.42",
         username="alice",
         proxyjump="login",
     )
@@ -169,7 +169,7 @@ def test_scheduler_transport_passes_proxy_socket_and_closes_it(monkeypatch):
     client = transport._connect_locked()
 
     assert client.connect_kwargs["sock"] is proxy
-    assert client.connect_kwargs["hostname"] == "10.0.0.42"
+    assert client.connect_kwargs["hostname"] == "192.0.2.42"
     transport.close()
     assert client.closed is True
     assert proxy.closed is True
@@ -185,7 +185,7 @@ def test_scheduler_transport_closes_proxy_after_connection_failure(monkeypatch):
         lambda *args, **kwargs: proxy,
     )
     transport = SSHTransport(
-        "10.0.0.42",
+        "192.0.2.42",
         username="alice",
         proxyjump="login",
     )
@@ -207,7 +207,7 @@ def test_remote_monitor_passes_proxy_socket_to_paramiko(monkeypatch):
     )
     client = RemoteClient(
         ServerInfo(
-            host="10.0.0.42",
+            host="192.0.2.42",
             port=22,
             username="alice",
             auth="key",
@@ -228,7 +228,7 @@ def test_scheduler_copies_proxyjump_from_server_config():
         cfg={
             "servers": [
                 {
-                    "hostname": "10.0.0.42",
+                    "hostname": "192.0.2.42",
                     "username": "alice",
                     "nickname": "gpu",
                     "proxyjump": "login",
@@ -254,7 +254,7 @@ def test_live_monitor_jump_helper_cannot_prompt_over_the_tui(monkeypatch):
         return _FakeProxy()
 
     monkeypatch.setattr("nvidb.connection.open_proxyjump_socket", open_proxy)
-    client = RemoteClient(ServerInfo(host="10.0.0.42", port=22, username="alice", auth="key", proxyjump="login"))
+    client = RemoteClient(ServerInfo(host="192.0.2.42", port=22, username="alice", auth="key", proxyjump="login"))
     client.secret_prompt = lambda text: "ui-managed secret"
     try:
         assert client.connect(allow_prompt=True, announce=False)
@@ -267,7 +267,7 @@ def test_server_config_round_trips_proxyjump():
     servers = ServerListInfo()
     servers.add_server(
         ServerInfo(
-            host="10.0.0.42",
+            host="192.0.2.42",
             port=22,
             username="alice",
             proxyjump="login",
@@ -290,7 +290,7 @@ def test_ssh_config_import_keeps_proxyjump(monkeypatch, tmp_path):
                 "  HostName login.example.com",
                 "  User jump-user",
                 "Host training-a100",
-                "  HostName 10.0.0.42",
+                "  HostName 192.0.2.42",
                 "  User alice",
                 "  IdentityFile ~/.ssh/id_ed25519",
                 "  ProxyJump login",
@@ -313,7 +313,7 @@ def test_ssh_config_import_keeps_proxyjump(monkeypatch, tmp_path):
     stored = yaml.safe_load(output.read_text())
     assert stored["servers"] == [
         {
-            "hostname": "10.0.0.42",
+            "hostname": "192.0.2.42",
             "port": 22,
             "username": "alice",
             "nickname": "training-a100",
