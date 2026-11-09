@@ -132,7 +132,7 @@ nvidb queue nodes --json        # the same as structured data
 ```
 
 ```
-  workstation  [up]  10.0.0.2  seen 00:00:00 ago
+  workstation  [up]  192.0.2.2  seen 00:00:00 ago
     GPU   MODEL                       UTIL  MEM              UNMANAGED      QUEUE  RESERVED  JOBS  FREE
     GPU0  NVIDIA GeForce RTX 3090 Ti  10%   23.2G/24.0G 97%  15.2G (blind)  0M     8.0G      1     316M
       unmanaged  ~15.2G of 23.2G in use; this driver reports no per-process memory
