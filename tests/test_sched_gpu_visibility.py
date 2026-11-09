@@ -314,7 +314,7 @@ def _tui_state(processes, attribution="processes", external=6000, queue_mem=4000
             "nodes": [
                 {
                     "name": "small-node",
-                    "hostname": "10.0.0.2",
+                    "hostname": "192.0.2.2",
                     "state": "up",
                     "enabled": True,
                     "last_seen": "2026-07-28T10:01:58+00:00",

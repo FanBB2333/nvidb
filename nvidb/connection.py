@@ -166,8 +166,8 @@ def _dcgm_metric_row(gpu):
     dram = _dcgm_percent(gpu.get("dram_active"))
     # Speed of light: the busiest of the pipes and DRAM.
     bounds = pipes + ([dram] if dram is not None else [])
-    instruction_throughput = max(pipes) if pipes else None
-    sol = max(bounds) if bounds else None
+    instruction_throughput = max(pipes, default=None)
+    sol = max(bounds, default=None)
     # The derived values are already 0-100, so they skip the ratio scaling.
     return {
         "GPU": gpu["gpu_index"],
@@ -505,14 +505,11 @@ class BaseClient(ABC):
         if nvml_error is not None:
             stats, system_info = self._nvidia_smi_base_info()
             system_info["fallback_reason"] = nvml_error
-        if stats.empty:
+        if stats.empty and self.connected is False:
             # The link can die mid-fetch. Say so, instead of letting one tick
             # look like a machine that never had an NVIDIA GPU.
-            if self.connected is False:
-                return pd.DataFrame(), self._connection_error_info()
-            return stats, system_info
-
-        if not include_advanced:
+            return pd.DataFrame(), self._connection_error_info()
+        if stats.empty or not include_advanced:
             return stats, system_info
         return self._add_advanced_gpu_info(stats, system_info)
 
@@ -594,7 +591,7 @@ class BaseClient(ABC):
             for gpu_index, gpu in enumerate(root.findall("gpu")):
                 pci = gpu.find("pci")
                 # nvidia-smi spells widths as "16x"; parse_link_number copes.
-                link_info = pci.find("pci_gpu_link_info") if pci is not None else None
+                link_info = gpu.find("pci/pci_gpu_link_info")
                 fb_memory_usage = gpu.find("fb_memory_usage")
                 utilization = gpu.find("utilization")
                 gpu_power_readings = gpu.find("gpu_power_readings")
@@ -611,7 +608,6 @@ class BaseClient(ABC):
                     power_draw = _xml_text(gpu_power_readings, "instant_power_draw")
 
                 # Same shape as the NVML process entries.
-                processes_element = gpu.find("processes")
                 processes = [
                     {
                         "pid": _xml_text(process_info, "pid"),
@@ -622,11 +618,7 @@ class BaseClient(ABC):
                         "type": _xml_text(process_info, "type"),
                         "username": _xml_text(process_info, "username", None),
                     }
-                    for process_info in (
-                        processes_element.findall("process_info")
-                        if processes_element is not None
-                        else ()
-                    )
+                    for process_info in gpu.findall("processes/process_info")
                 ]
 
                 rows.append(
@@ -642,7 +634,7 @@ class BaseClient(ABC):
                         "free": _xml_text(fb_memory_usage, "free"),
                         "gpu_util": _xml_text(utilization, "gpu_util"),
                         "memory_util": _xml_text(utilization, "memory_util"),
-                        "gpu_temp": _xml_text(gpu.find("temperature"), "gpu_temp"),
+                        "gpu_temp": _xml_text(gpu, "temperature/gpu_temp"),
                         "power_state": power_state,
                         "power_draw": power_draw,
                         "current_power_limit": _xml_text(gpu_power_readings, "current_power_limit"),

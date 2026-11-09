@@ -91,7 +91,7 @@ Host login
     User jump-user
 
 Host training-a100
-    HostName 10.0.0.42
+    HostName 192.0.2.42
     User gpu-user
     ProxyJump login
 ```
