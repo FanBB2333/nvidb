@@ -31,6 +31,10 @@ class GPUSnapshot:
     power_usage: float  # watts
 
 
+def _mean(samples) -> float:
+    return sum(samples) / len(samples) if samples else 0.0
+
+
 @dataclass
 class GPUStats:
     """Aggregated GPU statistics for a monitoring session"""
@@ -60,21 +64,15 @@ class GPUStats:
     
     @property
     def avg_utilization(self) -> float:
-        if not self.utilization_samples:
-            return 0.0
-        return sum(self.utilization_samples) / len(self.utilization_samples)
+        return _mean(self.utilization_samples)
     
     @property
     def avg_temperature(self) -> float:
-        if not self.temperature_samples:
-            return 0.0
-        return sum(self.temperature_samples) / len(self.temperature_samples)
+        return _mean(self.temperature_samples)
     
     @property
     def avg_power(self) -> float:
-        if not self.power_samples:
-            return 0.0
-        return sum(self.power_samples) / len(self.power_samples)
+        return _mean(self.power_samples)
 
 
 class GPUMonitor:
@@ -233,11 +231,7 @@ def _format_delta(delta_bytes: int) -> str:
 def _get_caller_info(func: Callable) -> tuple:
     """Get function signature, file path, and line number"""
     try:
-        sig = inspect.signature(func)
-        source_file = inspect.getfile(func)
-        source_lines = inspect.getsourcelines(func)
-        line_number = source_lines[1]
-        return sig, source_file, line_number
+        return inspect.signature(func), inspect.getfile(func), inspect.getsourcelines(func)[1]
     except Exception:
         return None, None, None
 
@@ -281,7 +275,7 @@ def _print_stats(
             print("    Temperature:")
             print(f"      Peak:    {gpu_stat.temperature_peak}C")
             print(f"      Avg:     {gpu_stat.avg_temperature:.1f}C")
-            if gpu_stat.power_samples and any(p > 0 for p in gpu_stat.power_samples):
+            if any(p > 0 for p in gpu_stat.power_samples):
                 print("    Power:")
                 print(f"      Peak:    {gpu_stat.power_peak:.1f}W")
                 print(f"      Avg:     {gpu_stat.avg_power:.1f}W")

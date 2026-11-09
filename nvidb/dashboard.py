@@ -620,42 +620,52 @@ def _table_records(table: pd.DataFrame, columns):
     return records, tooltips
 
 
-def _gpu_datatable(table: pd.DataFrame, table_id=None):
-    visible = [c for c in table.columns if not c.startswith("_")]
-    records, tooltips = _table_records(table, visible)
-    id_kwargs = {"id": table_id} if table_id is not None else {}
+def _gpu_datatable(columns, **props):
+    """Sortable GPU DataTable with the util/mem_util percent bars."""
     return dash_table.DataTable(
-        **id_kwargs,
-        data=records,
-        columns=[{"name": c, "id": c} for c in visible],
+        columns=[{"name": c, "id": c} for c in columns],
         sort_action="native",
         cell_selectable=False,
         style_data_conditional=_PERCENT_BUCKET_STYLES,
-        tooltip_data=tooltips,
         tooltip_duration=None,
         **_TABLE_STYLE,
+        **props,
     )
 
 
-def _user_vram_fig(user_summary: dict, pal, *, title):
-    df = _user_summary_df(user_summary)
-    if df.empty:
-        return None
-    df = df.head(15)
+def _gpu_datatable_from(table: pd.DataFrame, **props):
+    """_gpu_datatable filled with `table`'s rows; `_`-prefixed columns stay hidden."""
+    visible = [c for c in table.columns if not c.startswith("_")]
+    records, tooltips = _table_records(table, visible)
+    return _gpu_datatable(visible, data=records, tooltip_data=tooltips, **props)
+
+
+def _user_bar_fig(df, x, text, pal, *, color, hovertemplate, xaxes, title):
+    """Horizontal bars over `df["user"]`, first row on top."""
     fig = go.Figure(
         go.Bar(
-            x=df["vram_mib"] / 1024.0,
+            x=x,
             y=df["user"],
             orientation="h",
-            marker=dict(color=ACCENT, opacity=0.85),
-            text=df["vram"],
+            marker=dict(color=color, opacity=0.85),
+            text=text,
             textposition="outside",
-            hovertemplate="%{y}: %{text}<extra></extra>",
+            hovertemplate=hovertemplate,
         )
     )
     fig.update_yaxes(autorange="reversed")
-    fig.update_xaxes(title=None, ticksuffix=" GB")
+    fig.update_xaxes(**xaxes)
     return _fig_layout(fig, pal, title=title, height=max(120, 44 + 26 * len(df)))
+
+
+def _user_vram_fig(user_summary: dict, pal, *, title):
+    df = _user_summary_df(user_summary).head(15)
+    if df.empty:
+        return None
+    return _user_bar_fig(
+        df, df["vram_mib"] / 1024.0, df["vram"], pal, color=ACCENT, hovertemplate="%{y}: %{text}<extra></extra>",
+        xaxes={"title": None, "ticksuffix": " GB"}, title=title,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -762,18 +772,7 @@ def _build_live_skeleton(sig):
             html.Div(id={"type": "live-caption", "index": idx}, className="nv-caption", style={"margin": "6px 0 10px"}),
         ]
         if s["kind"] == "gpus":
-            body.append(
-                dash_table.DataTable(
-                    id={"type": "live-table", "index": idx},
-                    columns=[{"name": c, "id": c} for c in s["cols"]],
-                    data=[],
-                    sort_action="native",
-                    cell_selectable=False,
-                    style_data_conditional=_PERCENT_BUCKET_STYLES,
-                    tooltip_duration=None,
-                    **_TABLE_STYLE,
-                )
-            )
+            body.append(_gpu_datatable(s["cols"], id={"type": "live-table", "index": idx}, data=[]))
             body.append(
                 html.Div(
                     [
@@ -865,12 +864,12 @@ def _advanced_children(info):
     adv_df = info.get("advanced_metrics")
     if isinstance(adv_df, pd.DataFrame) and not adv_df.empty:
         for title, cols in ADVANCED_METRIC_GROUPS:
-            cols_present = present_columns(adv_df.columns, list(cols))
+            cols_present = present_columns(adv_df.columns, cols)
             if len(cols_present) < 2:
                 continue
             sub = adv_df[cols_present].rename(columns=ADVANCED_METRIC_LABELS)
             adv_children.append(html.Div(title, className="nv-caption", style={"margin": "8px 0 4px"}))
-            adv_children.append(_gpu_datatable(sub, None))
+            adv_children.append(_gpu_datatable_from(sub))
     return adv_children or html.Div("No data", className="nv-caption")
 
 
@@ -1146,8 +1145,8 @@ def _metric_figure(node_df, metric_key, spec, gpu_label_map, pal, snapshot_ts=No
     fig = go.Figure()
     use_gl = len(long_df) > 4000
     trace_cls = go.Scattergl if use_gl else go.Scatter
+    # _downsample_per_gpu already left each GPU's rows in timestamp order.
     for i, (gpu_id, g) in enumerate(long_df.groupby("gpu_id", sort=True)):
-        g = g.sort_values("timestamp")
         fig.add_trace(
             trace_cls(
                 x=g["timestamp"],
@@ -1166,23 +1165,14 @@ def _metric_figure(node_df, metric_key, spec, gpu_label_map, pal, snapshot_ts=No
 
 
 def _time_share_fig(time_share_df, pal):
-    if time_share_df is None or time_share_df.empty:
+    if time_share_df.empty:
         return None
     df = time_share_df.head(12)
-    fig = go.Figure(
-        go.Bar(
-            x=df["share"],
-            y=df["user"],
-            orientation="h",
-            marker=dict(color="#1E88E5", opacity=0.85),
-            text=[f"{s:.0f}% ({n} snaps)" for s, n in zip(df["share"], df["snapshots"])],
-            textposition="outside",
-            hovertemplate="%{y}: %{x:.0f}%<extra></extra>",
-        )
+    return _user_bar_fig(
+        df, df["share"], [f"{s:.0f}% ({n} snaps)" for s, n in zip(df["share"], df["snapshots"])], pal,
+        color="#1E88E5", hovertemplate="%{y}: %{x:.0f}%<extra></extra>", xaxes={"range": [0, 115], "ticksuffix": "%"},
+        title="User GPU-time share (selected range)",
     )
-    fig.update_yaxes(autorange="reversed")
-    fig.update_xaxes(range=[0, 115], ticksuffix="%")
-    return _fig_layout(fig, pal, title="User GPU-time share (selected range)", height=max(120, 44 + 26 * len(df)))
 
 
 def _node_names(df):
@@ -1208,13 +1198,14 @@ def _session_kpis(info):
 
 def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal):
     """One node's card: metric charts, user shares and the snapshot table."""
+    node_rows = df[df["node"] == node]
     node_df = parsed[parsed["node"] == node]
     node_snapshot = snapshot[snapshot["node"] == node]
     node_table = _build_log_snapshot_table(node_snapshot)
 
     gpu_ids = sorted({int(g) for g in node_df["gpu_id"].dropna().unique()})
     gpu_names = {}
-    name_source = node_snapshot if not node_snapshot.empty else df[df["node"] == node]
+    name_source = node_snapshot if not node_snapshot.empty else node_rows
     for _, r in name_source[["gpu_id", "name"]].dropna().drop_duplicates().iterrows():
         gid = int(r["gpu_id"])
         nm = _strip_gpu_name(r["name"])
@@ -1244,7 +1235,7 @@ def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal
     else:
         section.append(html.Div("No chart data (pick metrics above).", className="nv-caption", style={"margin": "8px 0"}))
 
-    share_fig = _time_share_fig(_user_time_share_df(df[df["node"] == node]), pal)
+    share_fig = _time_share_fig(_user_time_share_df(node_rows), pal)
     vram_fig = _user_vram_fig(_user_memory_from_df(node_snapshot), pal, title="User VRAM @ snapshot")
     aux = [g for g in (
         dcc.Graph(figure=share_fig, config=_GRAPH_CONFIG) if share_fig else None,
@@ -1257,7 +1248,7 @@ def _node_section(node, df, parsed, snapshot, snapshot_ts, metrics_selected, pal
     if not node_table.empty:
         section.append(html.Div(f"Snapshot @ {_format_datetime(snapshot_ts)}", className="nv-caption",
                                 style={"margin": "8px 0 4px"}))
-        section.append(_gpu_datatable(node_table, {"type": "log-snap-table", "index": node}))
+        section.append(_gpu_datatable_from(node_table, id={"type": "log-snap-table", "index": node}))
 
     return html.Div(section, className="nv-card")
 
@@ -1523,16 +1514,10 @@ def create_app(*, db_path=None, include_remote=False):
         if query:
             q = str(query).strip().lower()
             records = [r for r in records if q in json.dumps(r, default=str).lower()]
-        selected = []
-        target = stored_session
-        if target is None and records:
-            target = records[0]["id"]  # newest first
-        for i, r in enumerate(records):
-            if target is not None and r["id"] == int(target):
-                selected = [i]
-                break
-        if not selected and records:
-            selected = [0]
+        # Keep the stored session selected, else the newest (first) row.
+        selected = [0] if records else []
+        if stored_session is not None:
+            selected = next(([i] for i, r in enumerate(records) if r["id"] == int(stored_session)), selected)
         return records, selected
 
     @app.callback(
@@ -1553,11 +1538,9 @@ def create_app(*, db_path=None, include_remote=False):
             return no_update, no_update, no_update, no_update
 
         df = _session_logs_df(db_path, session_id)
-        nodes = _node_names(df) if not df.empty else []
-        ts_count = int(df["timestamp"].dropna().nunique()) if not df.empty else 0
         body = html.Div(
             [
-                _logs_controls(session_id, nodes, ts_count),
+                _logs_controls(session_id, _node_names(df), int(df["timestamp"].nunique())),
                 dcc.Loading(html.Div(id="session-body"), type="dot", color=ACCENT),
             ]
         )
