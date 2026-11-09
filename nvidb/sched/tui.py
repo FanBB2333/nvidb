@@ -26,6 +26,7 @@ from ..tui_controls import (
     ActionMenu,
     HoverState,
     action_bar,
+    cycle_option,
 )
 from ..mouse import (
     MouseSequenceParser,
@@ -479,11 +480,6 @@ _JOB_ACTIONS = frozenset({"detail", "log", "cancel", "requeue", "priority", "mov
 def _free_style(free_mb: int) -> Optional[str]:
     """Scarcity colour for a card's free VRAM; plenty stays unstyled."""
     return None if free_mb >= 4096 else "yellow" if free_mb >= 1024 else "red"
-
-
-def _cycle(options, current):
-    """The option after `current`, wrapping around."""
-    return options[(options.index(current) + 1) % len(options)]
 
 
 class _Worker(threading.Thread):
@@ -3321,7 +3317,7 @@ class QueueTUI:
             self._toggle_log()
         elif action == "filter":
             self._set_scope()
-            self.filter = value if value in FILTERS else _cycle(FILTERS, self.filter)
+            self.filter = value if value in FILTERS else cycle_option(FILTERS, self.filter)
             self._reset_job_selection_for_view()
         elif action == "sort":
             if value in SORT_KEYS:
@@ -3331,7 +3327,7 @@ class QueueTUI:
                     self.sort_key = value
                     self.sort_reverse = False
             else:
-                self.sort_key = _cycle(SORT_KEYS, self.sort_key)
+                self.sort_key = cycle_option(SORT_KEYS, self.sort_key)
                 self.sort_reverse = False
             if self._snapshot is not None:
                 self.jobs = self._visible_jobs(self._snapshot)
@@ -3360,7 +3356,7 @@ class QueueTUI:
                     )
         elif action == "procs":
             self._resource_scroll = None
-            self.proc_view = _cycle(PROC_VIEWS, self.proc_view)
+            self.proc_view = cycle_option(PROC_VIEWS, self.proc_view)
             # Process rows belong to the capacity view.  Switching here makes
             # `p` useful from the default flow view instead of changing hidden
             # state with no visible result.
@@ -3368,12 +3364,12 @@ class QueueTUI:
         elif action == "resource_view":
             self._resource_scroll = None
             self.resource_view = (
-                value if value in RESOURCE_VIEWS else _cycle(RESOURCE_VIEWS, self.resource_view)
+                value if value in RESOURCE_VIEWS else cycle_option(RESOURCE_VIEWS, self.resource_view)
             )
             if self.resource_view == "overview":
                 self.focus = "jobs"
         elif action == "theme":
-            self.theme = _cycle(THEME_ORDER, self.theme)
+            self.theme = cycle_option(THEME_ORDER, self.theme)
             # Persist over what is stored so the monitor TUI's own view
             # settings survive the write.
             try:

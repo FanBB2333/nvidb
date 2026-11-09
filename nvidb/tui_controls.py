@@ -96,6 +96,11 @@ class HoverState:
         return lines
 
 
+def cycle_option(options, current):
+    """The option after `current`, wrapping around."""
+    return options[(options.index(current) + 1) % len(options)]
+
+
 def action_bar(controls, width, style, *, max_rows=1):
     """Lay out whole buttons, keeping overflow reachable through More.
 

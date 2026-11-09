@@ -39,7 +39,7 @@ from .mouse import (
 )
 from .nvml import PynvmlCollector, make_nvml_agent_command
 from .process_view import ProcessPanel
-from .tui_controls import PAGE_DOWN_KEYS, PAGE_UP_KEYS, ActionMenu, HoverState, action_bar
+from .tui_controls import PAGE_DOWN_KEYS, PAGE_UP_KEYS, ActionMenu, HoverState, action_bar, cycle_option
 from .ssh_proxy import close_quietly, open_proxyjump_socket
 from .tui_theme import (
     ANSI_THEMES,
@@ -6177,13 +6177,9 @@ class NVClientPool:
         self._pending_process_signal = None
         self._apply_view_change()
 
-    @staticmethod
-    def _next_mode(modes, current):
-        return modes[(modes.index(current) + 1) % len(modes)]
-
     def _cycle_unified_sort_mode(self):
         self._set_unified_sort_mode(
-            self._next_mode(self.UNIFIED_SORT_MODES, self._get_unified_sort_mode())
+            cycle_option(self.UNIFIED_SORT_MODES, self._get_unified_sort_mode())
         )
 
     def _set_unified_sort_mode(self, mode):
@@ -6195,7 +6191,7 @@ class NVClientPool:
 
     def _cycle_unified_filter_mode(self):
         self._set_unified_filter_mode(
-            self._next_mode(self.UNIFIED_FILTER_MODES, self._get_unified_filter_mode())
+            cycle_option(self.UNIFIED_FILTER_MODES, self._get_unified_filter_mode())
         )
 
     def _set_unified_filter_mode(self, mode):
@@ -6254,7 +6250,7 @@ class NVClientPool:
 
     def _cycle_unified_process_sort(self):
         return self._set_unified_process_sort(
-            self._next_mode(self.UNIFIED_PROCESS_SORT_MODES, self._get_unified_process_sort_mode())
+            cycle_option(self.UNIFIED_PROCESS_SORT_MODES, self._get_unified_process_sort_mode())
         )
 
     def _adjust_unified_process_rows(self, delta):
