@@ -2363,8 +2363,7 @@ class Scheduler:
                 # on the process group first and fall back to the pid itself.
                 job_id = pid_to_job.get(pid)
                 if job_id is None:
-                    pgid = probe.process_groups.get(pid)
-                    job_id = pgid_to_job.get(pgid) if pgid is not None else None
+                    job_id = pgid_to_job.get(probe.process_groups.get(pid))
                 process_rows.append(
                     GpuProcess(
                         pid=int(pid or 0),
@@ -2373,7 +2372,7 @@ class Scheduler:
                         username=process.get("username"),
                         kind=process.get("type"),
                         job_id=job_id,
-                        job_name=job_names.get(job_id) if job_id else None,
+                        job_name=job_names.get(job_id),
                     ).to_dict()
                 )
                 if job_id is None:
@@ -2526,9 +2525,7 @@ class Scheduler:
             for node in nodes:
                 cpu_slots[node.name] = max(0, max_cpu_jobs - running_cpu.get(node.name, 0))
 
-        budgets: Dict[str, List[GpuBudget]] = {}
-        for node in nodes:
-            budgets[node.name] = self._gpu_budgets(node)
+        budgets = {node.name: self._gpu_budgets(node) for node in nodes}
 
         # Lanes are an explicit order a person wrote down, so they are placed
         # before the opportunistic pool competes for the same budget.
@@ -2573,22 +2570,18 @@ class Scheduler:
                     # started. Do not try a second node in that uncertain case.
                     launch_errors.append((node_name, str(error)))
                     summary["errors"].append({"job": job.id, "error": str(error)})
-                    # The durable intent still owns this placement even when
-                    # its launch acknowledgement was lost.
-                    if job.gpus <= 0 and node_name in cpu_slots:
-                        cpu_slots[node_name] = max(0, cpu_slots[node_name] - 1)
-                    _charge_budgets(budgets[node_name], gpu_ids, job.vram_mb)
-                    self._renew_tick_lease()
-                    break
-
-                launched = True
+                else:
+                    launched = True
                 self._renew_tick_lease()
+                # The durable intent owns this placement even when its launch
+                # acknowledgement was lost, so it is charged either way.
                 if job.gpus <= 0 and node_name in cpu_slots:
                     cpu_slots[node_name] = max(0, cpu_slots[node_name] - 1)
                 _charge_budgets(budgets[node_name], gpu_ids, job.vram_mb)
-                summary["dispatched"].append(
-                    {"id": job.id, "node": node_name, "gpu_ids": gpu_ids}
-                )
+                if launched:
+                    summary["dispatched"].append(
+                        {"id": job.id, "node": node_name, "gpu_ids": gpu_ids}
+                    )
                 break
 
             if not launched and launch_errors:
@@ -2968,8 +2961,7 @@ class Scheduler:
                     node=lane.node,
                     message=(
                         f"pid {entry.get('pid')} on GPU "
-                        f"{','.join(str(i) for i in gpu_ids) or '-'} "
-                        f"(lane {lane.name})"
+                        f"{_csv_text(gpu_ids) or '-'} (lane {lane.name})"
                     ),
                     data={
                         "pid": entry.get("pid"),
@@ -3198,11 +3190,10 @@ class Scheduler:
         if job.gpus <= 0:
             return True
         by_index = {budget.index: budget for budget in budgets.get(node.name, [])}
-        for index in lane.gpu_ids:
-            budget = by_index.get(index)
-            if budget is None or not budget.fits(job.vram_mb, max_jobs):
-                return False
-        return True
+        return all(
+            index in by_index and by_index[index].fits(job.vram_mb, max_jobs)
+            for index in lane.gpu_ids
+        )
 
     def _attempt_launch(
         self,
@@ -3269,12 +3260,13 @@ class Scheduler:
             lane = dbm.get_lane(self.conn, job.lane)
             if lane is None:
                 return None
+            lane_gpus = set(lane.gpu_ids)
             gpu_inventory = [
-                (node, [gpu for gpu in node.gpus if gpu.index in set(lane.gpu_ids)])
+                (node, [gpu for gpu in node.gpus if gpu.index in lane_gpus])
                 for node in candidates
                 if node.name == lane.node
             ]
-            if not gpu_inventory or not any(gpus for _node, gpus in gpu_inventory):
+            if not any(gpus for _node, gpus in gpu_inventory):
                 return None  # the lane's cards are not in view yet
         else:
             gpu_inventory = [
@@ -3485,11 +3477,7 @@ class Scheduler:
                 )
                 chosen = usable[: job.gpus]
             slack = sum(budget.free_mb for budget in chosen)
-            rank = (
-                (-slack, min(b.util_percent for b in chosen))
-                if spread
-                else (slack, min(b.util_percent for b in chosen))
-            )
+            rank = (-slack if spread else slack, min(b.util_percent for b in chosen))
             if best_choice is None or rank < best_choice[0]:
                 best_choice = (rank, node.name, [budget.index for budget in chosen])
 
@@ -3569,10 +3557,7 @@ class Scheduler:
                 "job_started",
                 job_id=job.id,
                 node=node.name,
-                message=(
-                    f"pid {launched.pid} on GPU "
-                    f"{','.join(str(i) for i in job.gpu_ids) or '-'}"
-                ),
+                message=f"pid {launched.pid} on GPU {_csv_text(job.gpu_ids) or '-'}",
                 data={
                     "pid": launched.pid,
                     "gpu_ids": job.gpu_ids,
