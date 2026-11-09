@@ -2254,14 +2254,8 @@ class NVClientPool:
         if mode == "errors":
             return table.iloc[0:0].copy()
 
-        matches = []
-        for _, row in table.iterrows():
-            capacity = self._unified_gpu_capacity(row)
-            matches.append(
-                capacity["available"]
-                if mode == "available"
-                else capacity["busy"]
-            )
+        # The remaining modes ("available", "busy") each name a capacity flag.
+        matches = [self._unified_gpu_capacity(row)[mode] for _, row in table.iterrows()]
         return table.loc[matches].reset_index(drop=True)
 
     def _sort_unified_gpu_table(self, table):
@@ -2275,20 +2269,19 @@ class NVClientPool:
             self._unified_gpu_capacity(row)
             for _, row in sorted_table.iterrows()
         ]
+        # Unknown load sorts last: below 0% when ranking by utilization,
+        # above 100% when looking for idle GPUs.
+        unknown = -1 if mode == "utilization" else 101
         sorted_table["_nvidb_order"] = range(len(sorted_table))
         sorted_table["_nvidb_available"] = [
             1 if values["available"] else 0 for values in capacity
         ]
         sorted_table["_nvidb_util"] = [
-            values["utilization"]
-            if values["utilization"] is not None
-            else (-1 if mode == "utilization" else 101)
+            values["utilization"] if values["utilization"] is not None else unknown
             for values in capacity
         ]
         sorted_table["_nvidb_memory"] = [
-            values["memory_percent"]
-            if values["memory_percent"] is not None
-            else (-1 if mode == "utilization" else 101)
+            values["memory_percent"] if values["memory_percent"] is not None else unknown
             for values in capacity
         ]
         sorted_table["_nvidb_free"] = [
@@ -2586,16 +2579,10 @@ class NVClientPool:
         client_details = meta.get("process_details_by_client", {}).get(client_index, {})
         return list(client_details.get(str(selected_row.get("GPU", "")), []))
 
-    def _get_sorted_unified_processes(
-        self,
-        raw_stats_by_client,
-        selected_row,
-    ):
-        processes = self._get_unified_process_details(
-            raw_stats_by_client,
-            selected_row,
+    def _get_sorted_unified_processes(self, raw_stats_by_client, selected_row):
+        return self._filter_and_sort_processes(
+            self._get_unified_process_details(raw_stats_by_client, selected_row)
         )
-        return self._filter_and_sort_processes(processes)
 
     def _filter_and_sort_processes(self, processes):
         """Apply the active view to cached rows without mutating the source."""
@@ -2635,9 +2622,7 @@ class NVClientPool:
 
     def _get_unified_process_sort_mode(self):
         mode = self.unified_process_sort_mode
-        if mode in self.UNIFIED_PROCESS_SORT_MODES:
-            return mode
-        return "vram"
+        return mode if mode in self.UNIFIED_PROCESS_SORT_MODES else "vram"
 
     @staticmethod
     def _process_elapsed_seconds(value):
