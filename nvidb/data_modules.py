@@ -1,6 +1,5 @@
 import logging
-from typing import List, Optional
-from typing import Literal
+from typing import List, Literal, Optional
 from dataclasses import dataclass, asdict, field
 
 from .config import _read_yaml, normalize_gpu_indices
@@ -53,9 +52,7 @@ class ServerListInfo:
             data = asdict(server)
             data["hostname"] = data.pop("host", None)
             data["nickname"] = data.pop("description", None)
-            for key in [k for k, v in data.items() if v is None]:
-                data.pop(key, None)
-            servers.append(data)
+            servers.append({key: value for key, value in data.items() if value is not None})
         return servers
 
     def __str__(self):
@@ -69,22 +66,17 @@ class ServerListInfo:
         cls._deprecated_warnings_emitted.add(token)
         logging.warning("Config key `%s` is deprecated; please use `%s` instead.", old_key, new_key)
 
-    @staticmethod
-    def _normalize_server_dict(server: dict) -> dict:
+    @classmethod
+    def _normalize_server_dict(cls, server: dict) -> dict:
         server = dict(server or {})
-        hostname = server.get("hostname")
-        if "host" in server:
-            ServerListInfo._warn_deprecated_key("host", "hostname")
-        if hostname is not None:
-            server["host"] = hostname
-        server.pop("hostname", None)
-
-        nickname = server.get("nickname")
-        if "description" in server:
-            ServerListInfo._warn_deprecated_key("description", "nickname")
-        if nickname is not None:
-            server["description"] = nickname
-        server.pop("nickname", None)
+        # config.yml spells these `hostname`/`nickname` while ServerInfo keeps
+        # the older names; the new spelling wins when a server has both.
+        for old_key, new_key in (("host", "hostname"), ("description", "nickname")):
+            value = server.pop(new_key, None)
+            if old_key in server:
+                cls._warn_deprecated_key(old_key, new_key)
+            if value is not None:
+                server[old_key] = value
         return server
 
     @classmethod
