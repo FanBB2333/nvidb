@@ -3124,22 +3124,15 @@ class NVClientPool:
                 "state": state,
                 "command": command,
             }
+            vram_color = self._threshold_color(gpu_percent, 50, 80)
             colors = {
                 "sel": "cyan",
                 "pid": "light_grey",
                 "user": "light_grey",
-                "vram": self._threshold_color(
-                    gpu_percent, 50, 80
-                ),
-                "gpu": self._threshold_color(
-                    gpu_percent, 50, 80
-                ),
-                "cpu": self._threshold_color(
-                    cpu_percent, 70, 100
-                ),
-                "mem": self._threshold_color(
-                    mem_percent, 20, 40
-                ),
+                "vram": vram_color,
+                "gpu": vram_color,
+                "cpu": self._threshold_color(cpu_percent, 70, 100),
+                "mem": self._threshold_color(mem_percent, 20, 40),
                 "rss": "dark_grey",
                 "time": "dark_grey",
                 "state": self._process_state_color(state),
@@ -3336,16 +3329,14 @@ class NVClientPool:
             (f"Elapsed {process.get('elapsed') or '-'}", "dark_grey"),
         ]
         if not compact_history:
-            usage_rows = panel.fields("Usage", usage_fields)
+            field_rows = panel.fields("Usage", usage_fields)
             if ultra_compact:
-                usage_rows = usage_rows[:1]
-            for plain, styled in usage_rows:
+                field_rows = field_rows[:1]
+            if not compact_layout:
+                field_rows += panel.fields("Details", detail_fields)
+            for plain, styled in field_rows:
                 process_line_map[len(lines)] = selected_index
                 lines.append(panel.line(plain, styled))
-            if not compact_layout:
-                for plain, styled in panel.fields("Details", detail_fields):
-                    process_line_map[len(lines)] = selected_index
-                    lines.append(panel.line(plain, styled))
 
         command = str(
             process.get("command") or process.get("process_name") or "N/A"
