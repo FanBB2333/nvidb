@@ -883,11 +883,12 @@ def renumber_lane(conn: sqlite3.Connection, lane: str, ordered_ids: Sequence[int
             "WHERE lane = ? AND state = 'running'",
             (lane,),
         ).fetchone()["top"] or 0)
-        for position, job_id in enumerate(ordered_ids, start=1):
-            conn.execute(
-                "UPDATE jobs SET lane_seq = ?, updated_at = ? WHERE id = ?",
-                (base + position * LANE_STEP, utcnow(), int(job_id)),
-            )
+        now = utcnow()
+        conn.executemany(
+            "UPDATE jobs SET lane_seq = ?, updated_at = ? WHERE id = ?",
+            [(base + position * LANE_STEP, now, int(job_id))
+             for position, job_id in enumerate(ordered_ids, start=1)],
+        )
 
 
 # --- jobs ------------------------------------------------------------------
