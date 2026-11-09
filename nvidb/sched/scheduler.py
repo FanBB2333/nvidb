@@ -787,9 +787,9 @@ class Scheduler:
     def _placeable_gpus(self, node: Node, pool: Optional[str]) -> List[GpuState]:
         """The node's queue GPUs open to a job in this pool (or in none)."""
         gpus = self._schedulable_gpus(node)
-        members = self._pool_members(pool)
-        if members is None:
+        if not pool:
             return gpus
+        members = self._pools.get(pool) or {}
         if node.name not in members:
             return []
         allowed = members[node.name]
