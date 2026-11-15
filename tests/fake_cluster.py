@@ -68,6 +68,9 @@ class FakeNode:
         self.reaped: List[int] = []
         # Jobs a reap was asked to leave a `cancelled` marker for.
         self.cancel_marked: List[int] = []
+        # Run directories that already hold another queue's job, as what a
+        # probe of them reports. Launches and the runner refuse them.
+        self.foreign_dirs: Dict[str, dict] = {}
         # Free space where jobs are written; None when the node cannot say.
         self.disk_free_mb: Optional[int] = 100_000
         self._next_pid = 1000
@@ -252,6 +255,8 @@ class FakeExecutor:
         if self.node.launch_error:
             raise LaunchRejected(self.node.launch_error)
         run_dir = run_dir or self.run_dir(job_id, attempt)
+        if run_dir in self.node.foreign_dirs:
+            raise LaunchRejected(f"{self.node.name}: {run_dir} holds another queue's job")
         existing = self.node.jobs.get(job_id)
         if existing and existing["run_dir"] == run_dir:
             return LaunchResult(pid=existing["pid"], pgid=existing["pgid"],
@@ -277,6 +282,10 @@ class FakeExecutor:
             raise TransportError(f"{self.node.name}: unreachable")
         probe = NodeProbe()
         for job_id, _run_dir in specs:
+            foreign = self.node.foreign_dirs.get(_run_dir)
+            if foreign is not None:
+                probe.jobs[job_id] = JobProbe(job_id=job_id, **foreign)
+                continue
             record = self.node.jobs.get(job_id)
             if record is None or record["run_dir"] != _run_dir:
                 continue
@@ -289,6 +298,7 @@ class FakeExecutor:
                 progress=record.get("progress"),
                 timed_out=record.get("timed_out", False),
                 finished_epoch=record.get("finished_epoch"),
+                owner=record.get("owner"),
             )
         probe.process_groups = self.node.process_groups()
         probe.disk_free_mb = self.node.disk_free_mb
@@ -434,6 +444,8 @@ class FakeLaneRunner:
             if needed and self._free_mb(spec.get("gpu_ids") or []) < needed + int(config.get("headroom_mb", 0)):
                 break  # the card filled up with work the queue did not start
             lane["queued"].pop(0)
+            if spec.get("run_dir") in self.node.foreign_dirs:
+                continue  # the real runner drops such a claim untouched
             lane["current"].append(self.node.start_lane_job(spec))
 
     def _state(self, lane_name: str) -> dict:

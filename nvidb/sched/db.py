@@ -334,7 +334,31 @@ def init_schema(conn: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO meta(key, value) VALUES('queue_id', ?)",
             (secrets.token_hex(6),),
         )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('node_layout', ?)",
+            (_initial_node_layout(conn),),
+        )
     set_meta(conn, "schema_version", SCHEMA_VERSION)
+
+
+def _initial_node_layout(conn: sqlite3.Connection) -> str:
+    """Where a queue keeps its files on its nodes, decided once and kept.
+
+    A queue that has ever launched a job keeps the flat layout it has always
+    used: processes still running an older nvidb tick the same database and
+    know only that layout, and one of them looking for a lane's runner in the
+    old place would start a second runner on the same card. Only a queue with
+    no history moves into a directory of its own on every node.
+    """
+    if conn.execute("SELECT 1 FROM jobs LIMIT 1").fetchone():
+        return "flat"
+    try:
+        launched = conn.execute(
+            "SELECT 1 FROM sqlite_sequence WHERE name = 'jobs' AND seq > 0"
+        ).fetchone()
+    except sqlite3.OperationalError:  # no AUTOINCREMENT row was ever written
+        launched = None
+    return "flat" if launched else "queue"
 
 
 @contextmanager
@@ -390,6 +414,11 @@ def queue_id(conn: sqlite3.Connection) -> str:
     same queue and keeps the identity.
     """
     return str(get_meta(conn, "queue_id"))
+
+
+def node_layout(conn: sqlite3.Connection) -> str:
+    """`flat` or `queue`: see `records.queue_root`."""
+    return str(get_meta(conn, "node_layout") or "flat")
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value) -> None:

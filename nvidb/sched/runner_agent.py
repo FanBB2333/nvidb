@@ -115,6 +115,16 @@ def pid_runs(pid, run_dir):
     return os.path.join(run_dir, "run.sh") in out.decode("utf-8", "replace")
 
 
+def manifest_owner(run_dir):
+    """Whom a run directory's manifest says it belongs to, if anyone."""
+    manifest = read_json(os.path.join(run_dir, "job.json"))
+    return manifest.get("owner") if isinstance(manifest, dict) else None
+
+
+class ForeignRunDir(Exception):
+    """The run directory already holds another queue's job."""
+
+
 def process_group_alive(pgid):
     """Whether a timed-out job still has live work in its private session.
 
@@ -218,6 +228,9 @@ class Job(object):
 
     def start(self):
         run_dir = self.run_dir
+        owner = manifest_owner(run_dir)
+        if owner and self.spec.get("owner") and owner != self.spec["owner"]:
+            raise ForeignRunDir("%s holds another queue's job (%s)" % (run_dir, owner))
         try:
             os.makedirs(run_dir)
         except OSError as error:
@@ -444,6 +457,16 @@ class Runner(object):
                 return
             try:
                 job.start()
+            except ForeignRunDir as error:
+                # Its files and exit code belong to that other job: nothing is
+                # written there and nothing is retired in this job's name. The
+                # controller reads the same manifest and fails the job.
+                log("job %s not started: %s" % (job.job_id, error))
+                try:
+                    os.unlink(job.path)
+                except OSError:
+                    pass
+                continue
             except Exception as error:  # a bad spec must not kill the runner
                 log("job %s failed to start: %s" % (job.job_id, error))
                 try:
@@ -551,6 +574,9 @@ DEFAULT_IDLE_EXIT = 900.0
 STATE_MARKER = "NVIDB_LANE_STATE"
 
 _SLUG_UNSAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+# Prints the queue a spool's lane.json names (written by `json.dump`).
+_SPOOL_QUEUE_SED = r's/.*"queue_id": *"\([0-9a-f]*\)".*/\1/p'
 
 
 def lane_slug(lane_name: str) -> str:
@@ -700,8 +726,19 @@ def build_sync_command(
     """Synchronize compatible specs without replaying an already claimed attempt."""
     slug = lane_slug(lane_name)
     marker = runner_marker(lane_name)
-    lines = [
-        f"d={spool_path_expr(spool_root, slug)}",
+    lines = [f"d={spool_path_expr(spool_root, slug)}"]
+    queue_id = (lane_config or {}).get("queue_id")
+    if queue_id:
+        # Two queues in the flat layout map the same lane onto one spool, and
+        # each would withdraw the other's staged work. The first to stage
+        # keeps it; the other fails its sync before touching anything.
+        lines += [
+            f'q=$(sed -n {shlex.quote(_SPOOL_QUEUE_SED)} "$d/lane.json" 2>/dev/null)',
+            f'if [ -n "$q" ] && [ "$q" != {shlex.quote(queue_id)} ]; then',
+            '  echo "lane spool $d belongs to queue $q" >&2; exit 1',
+            "fi",
+        ]
+    lines += [
         'mkdir -p "$d/queue" "$d/claimed" || exit 1',
         'p=$(cat "$d/runner.pid" 2>/dev/null | tr -d " \\n\\r")',
         "alive=0",

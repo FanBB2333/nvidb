@@ -381,6 +381,7 @@ class Scheduler:
         self._backends: Dict[str, NodeBackend] = {}
         self._lock = threading.RLock()
         self._queue_id: Optional[str] = None
+        self._node_layout: Optional[str] = None
 
     # --- identity -------------------------------------------------------
 
@@ -390,6 +391,31 @@ class Scheduler:
         if self._queue_id is None:
             self._queue_id = dbm.queue_id(self.conn)
         return self._queue_id
+
+    @property
+    def node_layout(self) -> str:
+        """`flat` or `queue`: where this queue keeps its files on its nodes."""
+        if self._node_layout is None:
+            self._node_layout = dbm.node_layout(self.conn)
+        return self._node_layout
+
+    def _node_root(self, root: str) -> str:
+        """This queue's part of a root that other queues may share on a node."""
+        return records.queue_root(root, self.queue_id, self.node_layout)
+
+    def _owner(self, job: Job) -> str:
+        """The owner this queue's manifest names in the job's run directory."""
+        # A lane job staged with its runner counts its attempt once it starts.
+        attempt = job.attempt if job.state == "running" else job.attempt + 1
+        return records.manifest_owner(self.queue_id, job.id, attempt, job.created_at)
+
+    def _foreign(self, job: Job, observed: JobProbe) -> bool:
+        """Whether the job's run directory holds another queue's job.
+
+        A directory without a manifest says nothing: older launches and an
+        attempt that has not started yet both look like that.
+        """
+        return observed.owner is not None and observed.owner != self._owner(job)
 
     def _manifest(self, job: Job, *, node: str, gpu_ids: Sequence[int], attempt: int,
                   allocation_mode: Optional[str]) -> Dict[str, Any]:
@@ -422,7 +448,7 @@ class Scheduler:
         return NodeBackend(
             node.name,
             transport,
-            job_root=str(self.settings["job_root"]),
+            job_root=self._node_root(str(self.settings["job_root"])),
             probe_timeout=float(self.settings["probe_timeout"]),
         )
 
@@ -1805,6 +1831,9 @@ class Scheduler:
                 if job.remote_pid is None:
                     self._resume_launch(node, backend, job, summary)
                 continue  # nothing learned this round; leave the job alone
+            if self._foreign(job, observed):
+                self._fail_foreign(node, job, observed, summary)
+                continue
 
             if observed.timed_out and observed.exit_code != 0:
                 if not observed.alive and not _leftover_group_pids(job, probe):
@@ -2054,6 +2083,9 @@ class Scheduler:
             observed = probe.jobs.get(job.id)
             if observed is None:
                 continue
+            if self._foreign(job, observed):
+                self._fail_foreign(node, job, observed, summary)
+                continue
 
             if observed.timed_out and observed.exit_code != 0 and not observed.alive:
                 job.remote_pid = observed.pid
@@ -2138,6 +2170,30 @@ class Scheduler:
                     {"id": job.id, "node": node.name, "lane": job.lane, "runner": True}
                 )
 
+    def _fail_foreign(self, node: Node, job: Job, observed: JobProbe,
+                      summary: Dict[str, Any]) -> None:
+        """Close a job whose run directory turned out to hold another queue's.
+
+        Two queues that both use the flat layout name their directories by
+        job ids that only mean something inside each queue. Nothing found in
+        such a directory is this job's - not the pid, not the exit code, not
+        the result - so none of it is taken. The attempt counts as used, so a
+        requeue runs the job in a directory of its own.
+        """
+        reason = (f"{job.run_dir} on {node.name} holds another queue's job "
+                  f"({observed.owner}); requeue this job to run it again")
+        attempt = job.attempt if job.state == "running" else job.attempt + 1
+        with dbm.transaction(self.conn):
+            dbm.update_job(self.conn, job.id, state="failed", node=node.name,
+                           attempt=attempt, remote_pid=None, remote_pgid=None,
+                           finished_at=utcnow(), last_error=reason)
+            dbm.add_event(self.conn, "job_finished", job_id=job.id, node=node.name,
+                          message=f"failed: {reason}",
+                          data={"state": "failed", "foreign_owner": observed.owner})
+        self._raise_alert("job_failed", f"{job.name or 'job'} collided with another queue's job",
+                          job_id=job.id, node=node.name, detail=reason, summary=summary)
+        summary["finished"].append({"id": job.id, "state": "failed", "exit_code": None})
+
     def _lane_gpu_ids(self, job: Job) -> List[int]:
         lane = dbm.get_lane(self.conn, job.lane) if job.lane and job.gpus > 0 else None
         return _lane_job_gpus(lane, job)
@@ -2216,7 +2272,8 @@ class Scheduler:
         probe = backend.executor.probe([(job.id, job.run_dir)],
                                        timeout=float(self.settings["probe_timeout"]))
         observed = probe.jobs.get(job.id)
-        if observed is None or not observed.finished or observed.timed_out:
+        if (observed is None or not observed.finished or observed.timed_out
+                or self._foreign(job, observed)):
             return False
         # Old runners did not leave a timeout marker. A nonzero exit at the
         # runtime limit may be a real runner timeout, so correct it only when
@@ -2798,6 +2855,8 @@ class Scheduler:
                                    allocation_mode=self._gpu_mode())
             gpu_ids = _lane_job_gpus(lane, job)
             mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
+            manifest = self._manifest(job, node=lane.node, gpu_ids=gpu_ids,
+                                      attempt=attempt, allocation_mode=mode)
             specs.append(
                 {
                     "job_id": job.id,
@@ -2810,6 +2869,8 @@ class Scheduler:
                     "headroom_mb": headroom,
                     "max_runtime_s": job.max_runtime_s,
                     "attempt": attempt,
+                    # The runner refuses a run directory holding someone else's job.
+                    "owner": manifest["owner"],
                     "script_b64": base64.b64encode(
                         build_run_script(
                             job_id=job.id,
@@ -2820,10 +2881,7 @@ class Scheduler:
                             env=job.env,
                             gpu_ids=gpu_ids,
                             node_name=lane.node,
-                            manifest=self._manifest(
-                                job, node=lane.node, gpu_ids=gpu_ids,
-                                attempt=attempt, allocation_mode=mode,
-                            ),
+                            manifest=manifest,
                         ).encode("utf-8")
                     ).decode("ascii"),
                 }
@@ -2831,7 +2889,9 @@ class Scheduler:
         return specs
 
     def _spool_root(self) -> str:
-        return str(self.settings.get("lane_spool_root") or runner_agent.DEFAULT_SPOOL_ROOT)
+        return self._node_root(
+            str(self.settings.get("lane_spool_root") or runner_agent.DEFAULT_SPOOL_ROOT)
+        )
 
     def _lane_window(self, lane: Lane) -> int:
         """How many of a lane's jobs its runner is handed in advance.
@@ -2904,7 +2964,8 @@ class Scheduler:
                     lane_name=lane.name,
                     specs=specs,
                     want_runner=want_runner,
-                    lane_config={"concurrency": lane.concurrency,
+                    lane_config={"queue_id": self.queue_id,
+                                 "concurrency": lane.concurrency,
                                  "gpu_mode": self._gpu_mode(),
                                  "max_jobs_per_gpu": self._max_gpu_jobs(),
                                  "headroom_mb": int(self.settings["headroom_mb"]),

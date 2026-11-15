@@ -40,6 +40,18 @@ _QUEUE_DIR = re.compile(r"^q-[0-9a-f]+$")
 # Enough of a run.sh to find everything before a very large inline command.
 _LISTING_SCRIPT_BYTES = 64 * 1024
 
+# Where a queue keeps its files under a root it may share with other queues.
+# Flat (`<root>/<id>`) is what every queue did before queues could share a
+# node, and stays with a queue that already launched work that way; a new
+# queue keeps its files in `<root>/q-<queue id>/`.
+LAYOUT_FLAT = "flat"
+LAYOUT_QUEUE = "queue"
+
+# Prints the owner a run directory's manifest names. A manifest is one line of
+# compact JSON whose strings escape every quote, so the pattern can only
+# match the top-level key; `sed` keeps it one process on any node.
+_OWNER_SED = r's/.*"owner":"\([^"]*\)".*/\1/p'
+
 
 # --- writing ----------------------------------------------------------------
 
@@ -101,6 +113,24 @@ def build_manifest(
         "max_runtime_s": job.max_runtime_s,
         "submitted_at": job.created_at,
     }
+
+
+def queue_dir_name(queue_id: str) -> str:
+    """A queue's own directory under a shared root."""
+    return f"q-{queue_id}"
+
+
+def queue_root(root: str, queue_id: str, layout: str) -> str:
+    """The part of a shared node root that belongs to one queue."""
+    if layout == LAYOUT_FLAT:
+        return root
+    return f"{root.rstrip('/')}/{queue_dir_name(queue_id)}"
+
+
+def owner_command(manifest_path: str) -> str:
+    """Shell printing the owner named by the manifest at `manifest_path`
+    (already shell syntax), or nothing when there is no such manifest."""
+    return f"sed -n {shlex.quote(_OWNER_SED)} {manifest_path} 2>/dev/null"
 
 
 def manifest_text(manifest: Dict[str, Any]) -> str:
@@ -208,6 +238,25 @@ class NodeRecord:
             partial=self.partial,
         )
         return payload
+
+
+def queue_labels(records: Sequence[NodeRecord]) -> Dict[Optional[str], str]:
+    """How a listing names each queue among `records`.
+
+    A queue goes by its host's name. Two queues on one host would share it,
+    so those get the start of their id as well, which `--queue` accepts.
+    """
+    ids_by_label: Dict[str, set] = {}
+    for record in records:
+        ids_by_label.setdefault(record.queue_label, set()).add(record.queue_id)
+    return {
+        record.queue_id: (
+            f"{record.queue_label}:{record.queue_id[:4]}"
+            if record.queue_id and len(ids_by_label[record.queue_label]) > 1
+            else record.queue_label
+        )
+        for record in records
+    }
 
 
 def default_root() -> str:

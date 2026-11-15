@@ -15,7 +15,7 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Optional, Sequence
 
-from .records import DEFAULT_JOB_ROOT, MANIFEST_NAME, manifest_text
+from .records import DEFAULT_JOB_ROOT, MANIFEST_NAME, manifest_text, owner_command
 from .transport import Transport, TransportError
 from .termination import build_termination_command
 
@@ -67,6 +67,9 @@ class JobProbe:
     finished_epoch: Optional[int] = None
     progress: Optional[str] = None
     timed_out: bool = False
+    # Whom the run directory's manifest says it belongs to, or None when it
+    # has none. A different owner means another queue's job lives there.
+    owner: Optional[str] = None
 
     @property
     def finished(self) -> bool:
@@ -229,13 +232,29 @@ def _with_launch_lock(run_dir: str, command: str) -> str:
             f"{shlex.quote(program)} {shlex.quote(run_dir)}")
 
 
-def _build_launch_command(run_dir: str, script: str) -> str:
+def _quoted_manifest(directory_var: str) -> str:
+    """The manifest inside the directory a node-side snippet holds in a variable."""
+    return f'"{directory_var}/{MANIFEST_NAME}"'
+
+
+def _build_launch_command(run_dir: str, script: str, owner: Optional[str] = None) -> str:
     """Build the remote bootstrap that installs, starts, or adopts ``run.sh``."""
     encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
     quoted_dir = shlex.quote(run_dir)
+    foreign = []
+    if owner:
+        # Job ids are only unique within a queue. A directory whose manifest
+        # names another owner holds someone else's job: nothing in it may be
+        # adopted, replaced or reported as this one's.
+        foreign = [
+            f"o=$({owner_command(_quoted_manifest('$d'))})",
+            f'if [ -n "$o" ] && [ "$o" != {shlex.quote(owner)} ]; then'
+            ' echo NVIDB_FOREIGN=1; exit 0; fi',
+        ]
     command = "\n".join(
         [
             f"d={quoted_dir}",
+            *foreign,
             'if [ -f "$d/cancelled" ]; then echo NVIDB_CANCELLED=1; exit 0; fi',
             # A finished attempt is just as non-repeatable as a live one.
             # Claim before fork: even a bootstrap killed between fork and the
@@ -356,10 +375,15 @@ class JobExecutor:
             node_name=node_name,
             manifest=manifest,
         )
+        owner = (manifest or {}).get("owner")
         result = self.transport.run(
-            _build_launch_command(run_dir, script), timeout=timeout
+            _build_launch_command(run_dir, script, owner), timeout=timeout
         )
         markers = _parse_markers(result.stdout)
+        if markers.get("NVIDB_FOREIGN") == 1:
+            raise LaunchRejected(
+                f"{self.transport.name}: {run_dir} holds another queue's job"
+            )
         if markers.get("NVIDB_REJECTED") == 1:
             raise LaunchRejected(
                 f"{self.transport.name}: job {job_id} launch rejected: "
@@ -407,7 +431,9 @@ class JobExecutor:
             '  _ec=$(cat "$_d/exit_code" 2>/dev/null | tr -d "\\n\\r")',
             '  _st=$(cat "$_d/started" 2>/dev/null | tr -d " \\n\\r")',
             '  _timeout=0; [ ! -f "$_d/timeout" ] || _timeout=1',
-            '  echo "JOB|$_id|$_pid|$_pgid|$_ec|$_alive|$_st|$_timeout"',
+            f"  _own=$({owner_command(_quoted_manifest('$_d'))})",
+            # The owner goes last: it is the only field that is not a number.
+            '  echo "JOB|$_id|$_pid|$_pgid|$_ec|$_alive|$_st|$_timeout|$_own"',
             # The status line is free-form text, so it travels on its own line
             # where only the first two fields need splitting.
             '  _line=$(tail -n 1 "$_d/status" 2>/dev/null | tr -d "\\n\\r")',
@@ -538,7 +564,7 @@ def parse_probe_output(text: str) -> NodeProbe:
             if job is not None:
                 job.progress = parts[2].strip() or None
         elif section == "jobs" and line.startswith("JOB|"):
-            parts = line.split("|")
+            parts = line.split("|", 8)
             if len(parts) < 6:
                 continue
             job_id = _maybe_int(parts[1])
@@ -557,6 +583,7 @@ def parse_probe_output(text: str) -> NodeProbe:
                 started_epoch=_maybe_int(parts[6]) if len(parts) > 6 else None,
                 finished_epoch=_maybe_int(status_parts[1]) if len(status_parts) > 1 else None,
                 timed_out=len(parts) > 7 and parts[7] == "1",
+                owner=(parts[8].strip() or None) if len(parts) > 8 else None,
             )
         elif section == "ps":
             parts = line.split()

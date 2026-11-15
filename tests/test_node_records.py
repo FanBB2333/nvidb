@@ -390,3 +390,15 @@ def test_reaping_a_closed_record_does_not_claim_a_cancellation(root):
     assert executor.reap(run_dir=launched.run_dir, pid=launched.pid, pgid=launched.pgid)
     _wait_finished(launched.run_dir)
     assert not os.path.exists(os.path.join(launched.run_dir, "cancelled"))
+
+
+def test_two_queues_on_one_host_are_told_apart_in_a_listing():
+    def record(queue_id, host="laptop"):
+        return records.NodeRecord(run_dir="/x", job_id=1, attempt=1, state="completed",
+                                  manifest={"queue_id": queue_id, "queue_host": host})
+    rows = [record("7c4b527b9281"), record("0ed9f74c2906"), record("aaaa00000000", "lab1"),
+            records.NodeRecord(run_dir="/y", job_id=2, attempt=1, state="failed")]
+    assert records.queue_labels(rows) == {
+        "7c4b527b9281": "laptop:7c4b", "0ed9f74c2906": "laptop:0ed9",
+        "aaaa00000000": "lab1", None: "?",
+    }

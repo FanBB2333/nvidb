@@ -7,6 +7,7 @@ import yaml
 from nvidb import config
 from nvidb.connection import RemoteClient
 from nvidb.data_modules import ServerInfo, ServerListInfo
+from nvidb.sched import db as dbm
 from nvidb.sched.model import Node
 from nvidb.sched.scheduler import Scheduler
 from nvidb.sched.transport import SSHTransport, TransportError
@@ -236,9 +237,10 @@ def test_remote_monitor_passes_proxy_socket_to_paramiko(monkeypatch):
     client._close_proxy()
 
 
-def test_scheduler_copies_proxyjump_from_server_config():
+def test_scheduler_copies_proxyjump_from_server_config(tmp_path):
     scheduler = Scheduler(
-        None,
+        # The node-side paths depend on which queue this is.
+        dbm.open_db(tmp_path / "queue.db"),
         cfg={
             "servers": [
                 {

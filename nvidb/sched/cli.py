@@ -1387,9 +1387,9 @@ def _here_root(args) -> str:
     return records_mod.expand_root(args.root) if args.root else records_mod.default_root()
 
 
-def _here_dict(record: records_mod.NodeRecord) -> Dict[str, Any]:
+def _here_dict(record: records_mod.NodeRecord, labels=None) -> Dict[str, Any]:
     payload = record.to_dict()
-    payload["queue_label"] = record.queue_label
+    payload["queue_label"] = (labels or {}).get(record.queue_id, record.queue_label)
     return payload
 
 
@@ -1408,7 +1408,8 @@ def _list_here(args) -> int:
         rows = [record for record in rows if record.node == args.node]
     if args.number:
         rows = rows[-args.number:]
-    jobs = [_here_dict(record) for record in rows]
+    labels = records_mod.queue_labels(rows)
+    jobs = [_here_dict(record, labels) for record in rows]
     if args.json:
         _print_json({"root": root, "jobs": jobs})
     else:
