@@ -47,6 +47,7 @@ from ..tui_theme import (
     wrap_display,
 )
 from . import db as dbm
+from . import records as records_mod
 from .model import (
     ACTIVE_JOB_STATES,
     TERMINAL_JOB_STATES,
@@ -59,6 +60,7 @@ from .model import (
     job_cells,
     join_ids,
     requested_place,
+    utcnow,
 )
 from .scheduler import Scheduler
 
@@ -687,6 +689,132 @@ class _Worker(threading.Thread):
             self._set_busy(False)
 
 
+# --- the node-local view -------------------------------------------------------
+
+# Finished jobs shown in the node view. The node keeps every job it ever ran;
+# the TUI is for what is happening now and lately, `job ls --here` for the rest.
+HERE_RECENT_LIMIT = 300
+
+
+def here_snapshot(root: str, *, recent_limit: int = HERE_RECENT_LIMIT):
+    """A TUI snapshot of this machine's own job directories.
+
+    Returns `(snapshot, run_dirs, hidden)`: the snapshot has the shape the TUI
+    renders, with no nodes, lanes or alerts - those belong to queues -
+    `run_dirs` maps each shown job id to its directory for reading logs, and
+    `hidden` counts jobs left out because another queue's newer job here has
+    the same id. The TUI tells jobs apart by id alone.
+    """
+    newest: Dict[int, Any] = {}
+    hidden = 0
+    for record in records_mod.scan(root):  # oldest first, so newest wins
+        previous = newest.get(record.job_id)
+        if previous is not None and previous.queue_id != record.queue_id:
+            hidden += 1
+        newest[record.job_id] = record
+    shown = sorted(newest.values(), key=lambda record: (record.sort_epoch, record.job_id))
+    counts: Dict[str, int] = {}
+    for record in shown:
+        counts[record.state] = counts.get(record.state, 0) + 1
+    live = [record for record in shown if record.state in ("pending", "running")]
+    finished = [record for record in reversed(shown) if record.state not in ("pending", "running")]
+    now = utcnow()
+    snapshot = {
+        "generated_at": now,
+        "db_path": root,
+        # A node view has no scheduler pass; this is when it was last read.
+        "last_tick_at": now,
+        "last_backup_at": None,
+        "tick_lock": None,
+        "keeper": {"installed": False, "running": False},
+        "counts": counts,
+        "held": [],
+        "nodes": [],
+        "lanes": [],
+        "pools": [],
+        "jobs": [record.to_dict() for record in live],
+        "recent": [record.to_dict() for record in finished[:recent_limit]],
+        "dependencies": [],
+        "alerts": [],
+        "open_alerts": 0,
+        "pending_reaps": 0,
+    }
+    return snapshot, {record.job_id: record.run_dir for record in shown}, hidden
+
+
+class _HereWorker(_Worker):
+    """Feeds the TUI from this machine's job directories instead of a queue.
+
+    Read-only: changing a job is the business of the queue that launched it,
+    which may be on another machine. No database is opened and no node is
+    contacted, so this works on a node with no queue of its own.
+    """
+
+    def __init__(self, root: str, refresh: float = 3.0):
+        super().__init__(db_path=None, refresh=refresh)
+        self.root = root
+        self.auto_tick = False
+        self._run_dirs: Dict[int, str] = {}
+        self._intro = f"node view: jobs that ran on this machine, from {root} (read-only)"
+        self.notice = (self._intro, "cyan")
+
+    def run(self) -> None:
+        next_refresh = 0.0
+        while not self._stop_event.is_set():
+            try:
+                action = self.actions.get(timeout=0.2)
+            except queue_module.Empty:
+                action = None
+            if action is not None:
+                if action[0] == "quit":
+                    break
+                if action[0] == "tick":
+                    next_refresh = 0.0
+                else:
+                    self.set_notice(
+                        "read-only node view: change jobs through the queue that launched them",
+                        "yellow",
+                    )
+            if time.time() >= next_refresh:
+                self._refresh()
+                next_refresh = time.time() + self.refresh
+
+    def _refresh(self) -> None:
+        self._set_busy(True)
+        try:
+            snapshot, run_dirs, hidden = here_snapshot(self.root)
+            self._run_dirs = run_dirs
+            log_text, log_job = self._fetch_log(None)
+            with self.state_lock:
+                self.snapshot = snapshot
+                self.error = None
+                if log_job is not None:
+                    self.log_text = log_text
+                    self.log_job = log_job
+                if hidden and self.notice and self.notice[0] == self._intro:
+                    self.notice = (
+                        f"{self._intro}; {hidden} older job(s) from other queues share an id "
+                        "with a newer one - `nvidb job ls --here` lists them all",
+                        "cyan",
+                    )
+        except Exception as error:
+            with self.state_lock:
+                self.error = f"{type(error).__name__}: {error}"
+        finally:
+            self._set_busy(False)
+
+    def _fetch_log(self, scheduler) -> Tuple[str, Optional[int]]:
+        with self.state_lock:
+            request = self.log_request
+        if not request:
+            return "", None
+        job_id, stream = request
+        run_dir = self._run_dirs.get(job_id)
+        if run_dir is None:
+            return "(log unavailable: no such job here)", job_id
+        return records_mod.read_log(run_dir, stream=stream, lines=200), job_id
+
+
 class QueueTUI:
     def __init__(
         self,
@@ -695,9 +823,14 @@ class QueueTUI:
         *,
         mouse_enabled: bool = True,
         theme: str = "classic",
+        here_root: Optional[str] = None,
     ):
         self.term = Terminal()
-        self.worker = _Worker(db_path=db_path, refresh=refresh)
+        self.worker = (
+            _HereWorker(here_root, refresh=refresh)
+            if here_root is not None
+            else _Worker(db_path=db_path, refresh=refresh)
+        )
         self.mouse_enabled = bool(mouse_enabled)
         self.theme = theme if theme in THEMES else "classic"
         self._mouse_reporting = False
@@ -3660,7 +3793,7 @@ class QueueTUI:
         return 0
 
 
-def run_tui(db_path=None, refresh: float = 3.0) -> int:
+def run_tui(db_path=None, refresh: float = 3.0, *, here_root: Optional[str] = None) -> int:
     from .cli import quiet_transport_logging
 
     # Log records written straight to the terminal would scribble over the UI.
@@ -3671,4 +3804,5 @@ def run_tui(db_path=None, refresh: float = 3.0) -> int:
         refresh=refresh,
         mouse_enabled=view_settings["mouse"],
         theme=view_settings["theme"],
+        here_root=here_root,
     ).run()

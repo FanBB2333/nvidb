@@ -15,13 +15,13 @@ import shlex
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, Optional, Sequence
 
+from .records import DEFAULT_JOB_ROOT, MANIFEST_NAME, manifest_text
 from .transport import Transport, TransportError
 from .termination import build_termination_command
 
 PROBE_MARKER = "NVIDB_PROBE_V1"
 PS_MARKER = "PSTABLE"
 DISK_MARKER = "DISKFREE"
-DEFAULT_JOB_ROOT = ".nvidb/jobs"
 
 # What a POSIX shell will accept on the left of `export NAME=value`.
 VALID_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -93,6 +93,7 @@ def build_run_script(
     env: Optional[Dict[str, str]] = None,
     gpu_ids: Optional[Sequence[int]] = None,
     node_name: Optional[str] = None,
+    manifest: Optional[Dict] = None,
 ) -> str:
     """Generate the wrapper script that owns one job's lifetime on a node.
 
@@ -102,6 +103,12 @@ def build_run_script(
     code from an EXIT trap: that way a command containing its own `exit`, or one
     cut short by a signal, still leaves a status behind, and the file appears
     atomically so a probe never reads a half-written value.
+
+    `manifest` (see `records.build_manifest`) is written beside the script
+    as the job starts, so the node keeps a description of the job that does
+    not depend on any queue's database. The wrapper writes it rather than
+    the launcher because lane jobs are started by the node's own runner from
+    this same script.
     """
     quoted_dir = shlex.quote(run_dir)
     lines = [
@@ -115,6 +122,17 @@ def build_run_script(
         # still report an honest runtime. Without it, a job that started and
         # finished between two passes looks as though it took no time at all.
         'date +%s > "$NVIDB_JOB_DIR/started" 2>/dev/null || true',
+    ]
+    if manifest is not None:
+        # Best effort and published atomically: a reader sees the whole
+        # manifest or none, and a full disk must not stop the job itself.
+        lines.append(
+            f"printf '%s\\n' {shlex.quote(manifest_text(manifest))}"
+            f' > "$NVIDB_JOB_DIR/{MANIFEST_NAME}.tmp" 2>/dev/null'
+            f' && mv -f "$NVIDB_JOB_DIR/{MANIFEST_NAME}.tmp" "$NVIDB_JOB_DIR/{MANIFEST_NAME}"'
+            " 2>/dev/null || true"
+        )
+    lines += [
         "nvidb_finish() {",
         "  nvidb_rc=$?",
         # The job command runs in this same shell, so whatever it switched on
@@ -318,6 +336,7 @@ class JobExecutor:
         attempt: int = 1,
         timeout: float = 60.0,
         run_dir: Optional[str] = None,
+        manifest: Optional[Dict] = None,
     ) -> LaunchResult:
         """Start or recover one attempt; an unconfirmed claim has no pid yet."""
         try:
@@ -335,6 +354,7 @@ class JobExecutor:
             env=env,
             gpu_ids=gpu_ids,
             node_name=node_name,
+            manifest=manifest,
         )
         result = self.transport.run(
             _build_launch_command(run_dir, script), timeout=timeout

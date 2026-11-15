@@ -31,6 +31,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .. import config as nvidb_config
 from . import db as dbm
 from . import keeper as keeper_mod
+from . import records
 from . import runner_agent
 from .executor import JobExecutor, JobProbe, LaunchRejected, NodeProbe, build_run_script
 from .model import (
@@ -379,6 +380,23 @@ class Scheduler:
         self._backend_factory = backend_factory or self._default_backend_factory
         self._backends: Dict[str, NodeBackend] = {}
         self._lock = threading.RLock()
+        self._queue_id: Optional[str] = None
+
+    # --- identity -------------------------------------------------------
+
+    @property
+    def queue_id(self) -> str:
+        """This queue's identity, which every job it launches records on its node."""
+        if self._queue_id is None:
+            self._queue_id = dbm.queue_id(self.conn)
+        return self._queue_id
+
+    def _manifest(self, job: Job, *, node: str, gpu_ids: Sequence[int], attempt: int,
+                  allocation_mode: Optional[str]) -> Dict[str, Any]:
+        return records.build_manifest(
+            job, queue_id=self.queue_id, node=node, gpu_ids=gpu_ids,
+            attempt=attempt, allocation_mode=allocation_mode,
+        )
 
     # --- backends ---------------------------------------------------------
 
@@ -2771,6 +2789,7 @@ class Scheduler:
                     dbm.update_job(self.conn, job.id, run_dir=run_dir,
                                    allocation_mode=self._gpu_mode())
             gpu_ids = _lane_job_gpus(lane, job)
+            mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
             specs.append(
                 {
                     "job_id": job.id,
@@ -2779,7 +2798,7 @@ class Scheduler:
                     "run_dir": run_dir,
                     "gpu_ids": gpu_ids,
                     "vram_mb": int(job.vram_mb or 0),
-                    "gpu_mode": (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode(),
+                    "gpu_mode": mode,
                     "headroom_mb": headroom,
                     "max_runtime_s": job.max_runtime_s,
                     "attempt": attempt,
@@ -2793,6 +2812,10 @@ class Scheduler:
                             env=job.env,
                             gpu_ids=gpu_ids,
                             node_name=lane.node,
+                            manifest=self._manifest(
+                                job, node=lane.node, gpu_ids=gpu_ids,
+                                attempt=attempt, allocation_mode=mode,
+                            ),
                         ).encode("utf-8")
                     ).decode("ascii"),
                 }
@@ -3531,6 +3554,10 @@ class Scheduler:
             attempt=job.attempt,
             timeout=float(self.settings["launch_timeout"]),
             run_dir=job.run_dir,
+            manifest=self._manifest(
+                job, node=node.name, gpu_ids=job.gpu_ids,
+                attempt=job.attempt, allocation_mode=job.allocation_mode,
+            ),
         )
         if launched.pid is None:
             dbm.update_job(self.conn, job.id,

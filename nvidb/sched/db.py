@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import random
+import secrets
 import sqlite3
 import threading
 import time
@@ -326,6 +327,13 @@ def init_schema(conn: sqlite3.Connection) -> None:
                     raise
     for statement in _ADDED_INDEXES:
         conn.execute(statement)
+    with transaction(conn):
+        # Created once, by whichever client opens the database first; OR
+        # IGNORE makes a concurrent first open keep a single identity.
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('queue_id', ?)",
+            (secrets.token_hex(6),),
+        )
     set_meta(conn, "schema_version", SCHEMA_VERSION)
 
 
@@ -372,6 +380,16 @@ def transaction(conn: sqlite3.Connection):
 def get_meta(conn: sqlite3.Connection, key: str):
     row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     return row["value"] if row else None
+
+
+def queue_id(conn: sqlite3.Connection) -> str:
+    """This queue's stable identity, recorded on every node it launches on.
+
+    Job ids are only unique within one database, and several machines may
+    each run their own queue on the same nodes. A copy of the database is the
+    same queue and keeps the identity.
+    """
+    return str(get_meta(conn, "queue_id"))
 
 
 def set_meta(conn: sqlite3.Connection, key: str, value) -> None:

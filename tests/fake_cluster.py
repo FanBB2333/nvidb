@@ -243,6 +243,7 @@ class FakeExecutor:
         attempt=1,
         timeout=None,
         run_dir=None,
+        manifest=None,
     ) -> LaunchResult:
         if not self.node.online:
             raise TransportError(f"{self.node.name}: unreachable")
@@ -264,6 +265,7 @@ class FakeExecutor:
             "gpu_ids": list(gpu_ids or []),
             "command": command,
             "progress": None,
+            "manifest": manifest,
         }
         self.node.logs[run_dir] = f"$ {command}\n"
         return LaunchResult(pid=pid, pgid=pid, run_dir=run_dir)

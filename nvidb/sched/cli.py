@@ -24,6 +24,7 @@ from ..tui_theme import display_width, fit_display, pad_display
 from . import backup as backup_mod
 from . import db as dbm
 from . import keeper as keeper_mod
+from . import records as records_mod
 from . import remote as remote_mod
 from .executor import VALID_ENV_KEY
 from .identity import default_submitter as _default_submitter
@@ -362,10 +363,11 @@ JOB_HEADERS = [
 ]
 
 
-def _job_row(job: Dict[str, Any], *, extra: Sequence[str] = ()) -> List[str]:
+def _job_row(job: Dict[str, Any], *, extra: Sequence[str] = (), queue: bool = False) -> List[str]:
     cells = job_cells(job)
     row = [
         str(job["id"]),
+        *([_short(job.get("queue_label"), 16)] if queue else []),
         display_state(job),
         _short(job["name"], 20),
         *(cells[key] for key in ("NODE", "GPU", "VRAM", "USED", "TIME", "RC")),
@@ -375,17 +377,19 @@ def _job_row(job: Dict[str, Any], *, extra: Sequence[str] = ()) -> List[str]:
     return row
 
 
-def _job_table(jobs: Sequence[Dict[str, Any]], indent: str = "  ") -> str:
+def _job_table(jobs: Sequence[Dict[str, Any]], indent: str = "  ", *, queue: bool = False) -> str:
     """Render jobs, adding PROGRESS and NOTE columns only when they carry data.
 
     Most rows have neither, and always reserving the width would squeeze the
-    command out of a normal terminal.
+    command out of a normal terminal. `queue` adds which queue each job
+    belongs to, for the node-local view where several queues meet.
     """
     optional = {"held_reason": "HELD BY", "progress": "PROGRESS", "notes": "NOTE"}
     extra = [key for key in optional if any(job[key] for job in jobs)]
-    headers = JOB_HEADERS + [optional[key] for key in extra]
+    headers = JOB_HEADERS[:1] + (["QUEUE"] if queue else []) + JOB_HEADERS[1:]
+    headers += [optional[key] for key in extra]
     return _table(
-        [_job_row(job, extra=extra) for job in jobs],
+        [_job_row(job, extra=extra, queue=queue) for job in jobs],
         headers,
         indent=indent,
         drop_columns=("USED", "RC", "NODE", "GPU", "VRAM", "PROGRESS", "NOTE"),
@@ -1283,6 +1287,8 @@ def cmd_submit(args) -> int:
 
 
 def cmd_list(args) -> int:
+    if args.here:
+        return _list_here(args)
     with closing(_open(args)) as scheduler:
         _refresh(scheduler, args)
         if args.held:
@@ -1306,6 +1312,8 @@ def cmd_list(args) -> int:
 
 
 def cmd_show(args) -> int:
+    if args.here:
+        return _show_here(args)
     with closing(_open(args)) as scheduler:
         _refresh(scheduler, args)
         job = dbm.get_job(scheduler.conn, args.id)
@@ -1329,6 +1337,8 @@ def cmd_show(args) -> int:
 
 
 def cmd_logs(args) -> int:
+    if args.here:
+        return _logs_here(args)
     with closing(_open(args)) as scheduler:
         _refresh(scheduler, args)
         job = dbm.get_job(scheduler.conn, args.id)
@@ -1365,6 +1375,133 @@ def cmd_logs(args) -> int:
         except KeyboardInterrupt:
             pass
         return 0
+
+
+# --- the node-local view ---------------------------------------------------
+#
+# `--here` reads the job directories on this machine instead of a queue: every
+# job that ran here, whichever machine's queue launched it. No database is
+# opened, no node is contacted and nothing is forwarded to a queue host.
+
+def _here_root(args) -> str:
+    return records_mod.expand_root(args.root) if args.root else records_mod.default_root()
+
+
+def _here_dict(record: records_mod.NodeRecord) -> Dict[str, Any]:
+    payload = record.to_dict()
+    payload["queue_label"] = record.queue_label
+    return payload
+
+
+def _list_here(args) -> int:
+    if args.held:
+        return _error("--held is a queue's decision; a node's own records cannot show it",
+                      as_json=args.json)
+    root = _here_root(args)
+    rows = records_mod.scan(root)
+    if args.queue:
+        rows = [record for record in rows if record.matches_queue(args.queue)]
+    states = {"pending", "running"} if args.active else set(args.state or [])
+    if states:
+        rows = [record for record in rows if record.state in states]
+    if args.node:
+        rows = [record for record in rows if record.node == args.node]
+    if args.number:
+        rows = rows[-args.number:]
+    jobs = [_here_dict(record) for record in rows]
+    if args.json:
+        _print_json({"root": root, "jobs": jobs})
+    else:
+        print(_job_table(jobs, indent="", queue=True))
+    return 0
+
+
+def _pick_here(args):
+    """The one record `job show/logs --here ID` means, or an error message.
+
+    Ids are only unique inside one queue, so an id two queues both used here
+    needs `--queue`; between attempts of one job the latest wins unless
+    `--attempt` says otherwise.
+    """
+    root = _here_root(args)
+    found = [
+        records_mod.read_record(run_dir, job_id, attempt)
+        for run_dir, job_id, attempt in records_mod.job_dirs(root)
+        if job_id == args.id and (args.attempt is None or attempt == args.attempt)
+    ]
+    if args.queue:
+        found = [record for record in found if record.matches_queue(args.queue)]
+    if not found:
+        return None, f"job {args.id} not found under {root}"
+    queues = {record.queue_id or "?" for record in found}
+    if len(queues) > 1:
+        labels = sorted({
+            f"{record.queue_label} (q-{record.queue_id})" if record.queue_id else "? (no manifest)"
+            for record in found
+        })
+        return None, (
+            f"job {args.id} exists here for several queues: {', '.join(labels)}; "
+            "pick one with --queue"
+        )
+    return max(found, key=lambda record: record.attempt), None
+
+
+def _show_here(args) -> int:
+    record, problem = _pick_here(args)
+    if record is None:
+        return _error(problem, as_json=args.json)
+    job = record.to_job()
+    job.result = records_mod.read_result(record.run_dir)
+    logs = records_mod.read_log(record.run_dir, lines=args.logs) if args.logs else None
+    if args.json:
+        payload = _here_dict(record)
+        payload["result"] = job.result
+        if logs is not None:
+            payload["log_tail"] = logs
+        _print_json(payload)
+        return 0
+    lines = _render_job_detail(job, logs=logs).splitlines()
+    queue = (
+        f"  queue       {record.queue_host or '-'} (q-{record.queue_id})"
+        if record.queue_id
+        else "  queue       unknown: started before job manifests, so only its files describe it"
+    )
+    lines.insert(1, queue)
+    print("\n".join(lines))
+    return 0
+
+
+def _logs_here(args) -> int:
+    record, problem = _pick_here(args)
+    if record is None:
+        return _error(problem, as_json=args.json)
+    stream = "stderr" if args.stderr else "stdout"
+    if not args.follow:
+        text = records_mod.read_log(record.run_dir, stream=stream, lines=args.number)
+        if args.json:
+            _print_json({"id": record.job_id, "stream": stream, "log": text})
+        else:
+            sys.stdout.write(text)
+            if text and not text.endswith("\n"):
+                sys.stdout.write("\n")
+        return 0
+    seen = ""
+    try:
+        while True:
+            # Decided before the read, as for a queue job: the lines a job
+            # writes as it finishes belong to the last read.
+            current = records_mod.read_record(record.run_dir, record.job_id, record.attempt)
+            done = current.state not in ("running", "pending")
+            text = records_mod.read_log(record.run_dir, stream=stream, lines=args.number)
+            sys.stdout.write(_unseen(seen, text))
+            sys.stdout.flush()
+            seen = text
+            if done:
+                break
+            time.sleep(2)
+    except KeyboardInterrupt:
+        pass
+    return 0
 
 
 def _unseen(seen: str, text: str) -> str:
@@ -1686,6 +1823,8 @@ def cmd_purge(args) -> int:
 def cmd_tui(args) -> int:
     from .tui import run_tui
 
+    if args.here:
+        return run_tui(refresh=args.refresh, here_root=_here_root(args))
     return run_tui(db_path=args.db_path, refresh=args.refresh)
 
 
@@ -1922,6 +2061,15 @@ def _register_queue_parsers(subparsers) -> None:
         queue_sub, "tui", cmd_tui, json_flag=False, help="Open the interactive queue TUI"
     )
     tui.add_argument("--refresh", type=float, default=argparse.SUPPRESS)
+    tui.add_argument(
+        "--here", action="store_true",
+        help="Show the jobs that ran on this machine, from its own job directories "
+             "(read-only; no database, no network)",
+    )
+    tui.add_argument(
+        "--root", default=None, metavar="DIR",
+        help="Job root for --here (default: this machine's queue.job_root, ~/.nvidb/jobs)",
+    )
 
 def _register_lane_parser(queue_sub) -> None:
     """Lane ordering and resident runner controls."""
@@ -2120,6 +2268,28 @@ def _register_submit_parser(job_sub) -> None:
         "command_parts", nargs="*", metavar="COMMAND", help="Command to run"
     )
 
+def _add_here_flags(parser: argparse.ArgumentParser, *, pick: bool = False) -> None:
+    """The node-local view: this machine's own job directories, no queue."""
+    parser.add_argument(
+        "--here", action="store_true",
+        help="Read the job directories on this machine instead of a queue: every job "
+             "that ran here, whichever machine submitted it (no database, no network)",
+    )
+    parser.add_argument(
+        "--root", default=None, metavar="DIR",
+        help="Job root for --here (default: this machine's queue.job_root, ~/.nvidb/jobs)",
+    )
+    parser.add_argument(
+        "--queue", default=None, metavar="QUEUE",
+        help="With --here: only the queue with this host name or queue id",
+    )
+    if pick:
+        parser.add_argument(
+            "--attempt", type=int, default=None,
+            help="With --here: which attempt to read (default: the latest)",
+        )
+
+
 def _register_job_read_parsers(job_sub) -> None:
     listing = _add_command(job_sub, "ls", cmd_list, help="List jobs")
     listing.add_argument("--state", action="append", choices=list(JOB_STATES), default=[])
@@ -2132,12 +2302,14 @@ def _register_job_read_parsers(job_sub) -> None:
     listing.add_argument("--node", default=None)
     listing.add_argument("-n", "--number", type=int, default=None, help="Show the newest N")
     _add_refresh_flags(listing)
+    _add_here_flags(listing)
 
     show = _add_command(job_sub, "show", cmd_show, help="Show one job in detail")
     show.add_argument("id", type=int)
     show.add_argument("--logs", type=int, nargs="?", const=40, default=0,
                       metavar="LINES", help="Include the tail of stdout")
     _add_refresh_flags(show)
+    _add_here_flags(show, pick=True)
 
     logs = _add_command(job_sub, "logs", cmd_logs, help="Read a job's output")
     logs.add_argument("id", type=int)
@@ -2145,6 +2317,7 @@ def _register_job_read_parsers(job_sub) -> None:
     logs.add_argument("--stderr", action="store_true", help="Read stderr instead")
     logs.add_argument("-f", "--follow", action="store_true", help="Keep streaming")
     _add_refresh_flags(logs)
+    _add_here_flags(logs, pick=True)
 
     wait = _add_command(job_sub, "wait", cmd_wait, help="Block until jobs finish")
     wait.add_argument("ids", nargs="+")
@@ -2290,7 +2463,8 @@ def _forward_to_queue_host(target: Dict[str, Any], args) -> int:
 def dispatch(args) -> int:
     """Run the handler argparse selected, or report a usable error."""
     quiet_transport_logging()
-    if not args.local:
+    # The node-local view describes this machine, so it is never forwarded.
+    if not args.local and not getattr(args, "here", False):
         target = remote_mod.load_target()
         if target is not None:
             try:
