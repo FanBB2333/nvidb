@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Dict, List, Optional
 
-from nvidb.sched.executor import JobProbe, LaunchRejected, LaunchResult, NodeProbe
+from nvidb.sched.executor import JobProbe, LaunchBusy, LaunchRejected, LaunchResult, NodeProbe
 from nvidb.sched.scheduler import Scheduler
 from nvidb.sched.transport import CommandResult, TransportError
 
@@ -71,6 +71,13 @@ class FakeNode:
         # Run directories that already hold another queue's job, as what a
         # probe of them reports. Launches and the runner refuse them.
         self.foreign_dirs: Dict[str, dict] = {}
+        # Other queues' reservations in the node's ledger, as a probe reads
+        # them; `ledger_late` ones appear only after the probe, just before a
+        # launch, which is the race a launch's claim exists to catch.
+        self.ledger: List[dict] = []
+        self.ledger_late: List[dict] = []
+        # What this queue's launches recorded in the ledger.
+        self.reservations: List[dict] = []
         # Free space where jobs are written; None when the node cannot say.
         self.disk_free_mb: Optional[int] = 100_000
         self._next_pid = 1000
@@ -249,6 +256,8 @@ class FakeExecutor:
         timeout=None,
         run_dir=None,
         manifest=None,
+        reservation=None,
+        seen=(),
     ) -> LaunchResult:
         if not self.node.online:
             raise TransportError(f"{self.node.name}: unreachable")
@@ -261,6 +270,13 @@ class FakeExecutor:
         if existing and existing["run_dir"] == run_dir:
             return LaunchResult(pid=existing["pid"], pgid=existing["pgid"],
                                 run_dir=run_dir, adopted=True)
+        if reservation:
+            cards = set(reservation["gpu_ids"])
+            for entry in self.node.ledger + self.node.ledger_late:
+                if (entry["queue_id"] != reservation["queue_id"]
+                        and cards & set(entry["gpu_ids"]) and entry["name"] not in seen):
+                    raise LaunchBusy(f"{self.node.name}: GPU taken by another queue's job")
+            self.node.reservations.append(dict(reservation, run_dir=run_dir))
         pid = self.node._allocate_pid()
         self.node.jobs[job_id] = {
             "pid": pid,
@@ -277,10 +293,10 @@ class FakeExecutor:
         self.node.logs[run_dir] = f"$ {command}\n"
         return LaunchResult(pid=pid, pgid=pid, run_dir=run_dir)
 
-    def probe(self, specs, timeout=None) -> NodeProbe:
+    def probe(self, specs, timeout=None, ledger=False) -> NodeProbe:
         if not self.node.online:
             raise TransportError(f"{self.node.name}: unreachable")
-        probe = NodeProbe()
+        probe = NodeProbe(ledger=[dict(entry) for entry in self.node.ledger] if ledger else [])
         for job_id, _run_dir in specs:
             foreign = self.node.foreign_dirs.get(_run_dir)
             if foreign is not None:

@@ -489,6 +489,9 @@ class GpuProcess:
     kind: Optional[str] = None
     job_id: Optional[int] = None
     job_name: Optional[str] = None
+    # Another queue's job this process belongs to, as `host:id`, found through
+    # the node's reservation ledger. Its memory is that queue's, not this one's.
+    queue: Optional[str] = None
 
     @property
     def managed(self) -> bool:
@@ -498,7 +501,7 @@ class GpuProcess:
     @property
     def owner(self) -> str:
         if self.job_id is None:
-            return "external"
+            return f"queue {self.queue}" if self.queue else "external"
         return f"job {self.job_id}" + (f" {self.job_name}" if self.job_name else "")
 
     def describe(self) -> str:
@@ -517,6 +520,7 @@ class GpuProcess:
             kind=data.get("type"),
             job_id=data.get("job_id"),
             job_name=data.get("job_name"),
+            queue=data.get("queue"),
         )
 
     def to_dict(self) -> Dict[str, Any]:
@@ -528,6 +532,7 @@ class GpuProcess:
             "type": self.kind,
             "job_id": self.job_id,
             "job_name": self.job_name,
+            "queue": self.queue,
             "managed": self.managed,
         }
 

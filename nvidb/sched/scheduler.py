@@ -31,9 +31,12 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from .. import config as nvidb_config
 from . import db as dbm
 from . import keeper as keeper_mod
+from . import ledger as ledger_mod
 from . import records
 from . import runner_agent
-from .executor import JobExecutor, JobProbe, LaunchRejected, NodeProbe, build_run_script
+from .executor import (
+    JobExecutor, JobProbe, LaunchBusy, LaunchRejected, NodeProbe, build_run_script,
+)
 from .model import (
     GpuProcess,
     GpuState,
@@ -382,6 +385,9 @@ class Scheduler:
         self._lock = threading.RLock()
         self._queue_id: Optional[str] = None
         self._node_layout: Optional[str] = None
+        # Per node: other queues' reservations the last probe found. A launch
+        # planned around them is refused if the node has a newer one.
+        self._ledger_seen: Dict[str, List[str]] = {}
 
     # --- identity -------------------------------------------------------
 
@@ -416,6 +422,18 @@ class Scheduler:
         attempt that has not started yet both look like that.
         """
         return observed.owner is not None and observed.owner != self._owner(job)
+
+    def _reservation(self, job: Job, *, gpu_ids: Sequence[int], attempt: int,
+                     mode: Optional[str], kind: str, run_dir: str = "") -> Optional[Dict[str, Any]]:
+        """What a node's ledger records for an attempt that takes GPUs."""
+        if not gpu_ids:
+            return None
+        return ledger_mod.build_entry(
+            queue_id=self.queue_id, queue_host=records.host_label(),
+            owner=records.manifest_owner(self.queue_id, job.id, attempt, job.created_at),
+            job_id=job.id, attempt=attempt, run_dir=run_dir, gpu_ids=gpu_ids,
+            vram_mb=job.vram_mb, mode=mode or self._gpu_mode(), kind=kind,
+        )
 
     def _manifest(self, job: Job, *, node: str, gpu_ids: Sequence[int], attempt: int,
                   allocation_mode: Optional[str]) -> Dict[str, Any]:
@@ -1701,7 +1719,11 @@ class Scheduler:
                 if job.run_dir
             ],
             timeout=float(self.settings["probe_timeout"]),
+            ledger=True,
         )
+        self._ledger_seen[node.name] = [
+            entry["name"] for entry in ledger_mod.others(probe.ledger, self.queue_id)
+        ]
         for job in running:
             observed = probe.jobs.get(job.id)
             if observed is not None:
@@ -2419,6 +2441,12 @@ class Scheduler:
         pgid_to_job = {job.remote_pgid: job.id for job in running if job.remote_pgid}
         pid_to_job = {job.remote_pid: job.id for job in running if job.remote_pid}
         job_names = {job.id: job.name for job in running}
+        # Other queues' reservations on this node, from its ledger.
+        others = ledger_mod.others(probe.ledger, self.queue_id)
+        other_by_pid = {entry["pid"]: entry for entry in others if entry.get("pid")}
+        other_by_group = {entry["pgid"]: entry for entry in others if entry.get("pgid")}
+        # (reservation name, gpu_index) -> MiB its processes use
+        other_measured: Dict[Tuple[str, int], int] = {}
 
         measured: Dict[Tuple[int, int], int] = {}  # (job_id, gpu_index) -> MiB
         states: List[dict] = []
@@ -2448,6 +2476,11 @@ class Scheduler:
                 job_id = pid_to_job.get(pid)
                 if job_id is None:
                     job_id = pgid_to_job.get(probe.process_groups.get(pid))
+                other = None
+                if job_id is None:
+                    other = other_by_pid.get(pid) or other_by_group.get(
+                        probe.process_groups.get(pid)
+                    )
                 process_rows.append(
                     GpuProcess(
                         pid=int(pid or 0),
@@ -2457,10 +2490,14 @@ class Scheduler:
                         kind=process.get("type"),
                         job_id=job_id,
                         job_name=job_names.get(job_id),
+                        queue=ledger_mod.label(other) if other else None,
                     ).to_dict()
                 )
                 if job_id is None:
                     external_procs += 1
+                    if other is not None:
+                        key = (other["name"], index)
+                        other_measured[key] = other_measured.get(key, 0) + process_mb
                     continue
                 ours_mb += process_mb
                 key = (job_id, index)
@@ -2475,10 +2512,27 @@ class Scheduler:
             reserved_mb = sum(
                 max(job.vram_mb, measured.get((job.id, index), 0)) for job in on_gpu
             )
+            # Another queue's reservation is charged in full until its job
+            # grows into it, exactly as this queue's own are. Counting only
+            # what NVML sees would let two queues promise the same memory.
+            held = [entry for entry in others if index in (entry.get("gpu_ids") or [])]
+            held_mb = sum(int(entry.get("vram_mb") or 0) for entry in held)
+            promised_mb = sum(
+                max(0, int(entry.get("vram_mb") or 0) - other_measured.get((entry["name"], index), 0))
+                for entry in held
+            )
+            # Exclusive placement must see a reserved card as taken even
+            # before the job holding it shows up in NVML.
+            external_procs += sum(1 for entry in held if (entry["name"], index) not in other_measured)
 
-            if reported_mb > 0 or not on_gpu:
+            if reported_mb > 0 or not (on_gpu or held):
                 attribution = "processes"
-                external_mb = max(0, used_mb - ours_mb)
+                external_mb = max(0, used_mb - ours_mb) + promised_mb
+            elif not on_gpu:
+                # NVML attributes nothing, so other queues' jobs cannot be
+                # measured: their reservations are charged whole.
+                attribution = "blind"
+                external_mb = max(held_mb, used_mb)
             else:
                 # Memory is in use, this queue has jobs here, and NVML attributed
                 # none of it - the WSL case, where the card is driven from
@@ -2487,7 +2541,7 @@ class Scheduler:
                 # credit our jobs up to their reservation rather than charging
                 # them once as "external" and again as "reserved".
                 attribution = "blind"
-                external_mb = max(0, used_mb - reserved_mb)
+                external_mb = max(held_mb, used_mb - reserved_mb)
 
             states.append(
                 {
@@ -2643,6 +2697,13 @@ class Scheduler:
                 node_name, gpu_ids = placement
                 try:
                     self._launch(nodes_by_name[node_name], job, gpu_ids)
+                except LaunchBusy as error:
+                    # Another queue took the card a moment ago. Try elsewhere
+                    # now, or here again on the next pass; nothing failed.
+                    summary.setdefault("busy", []).append({"job": job.id, "error": str(error)})
+                    excluded.add(node_name)
+                    self._renew_tick_lease()
+                    continue
                 except LaunchRejected as error:
                     launch_errors.append((node_name, str(error)))
                     summary["errors"].append({"job": job.id, "error": str(error)})
@@ -2871,6 +2932,12 @@ class Scheduler:
                     "attempt": attempt,
                     # The runner refuses a run directory holding someone else's job.
                     "owner": manifest["owner"],
+                    "queue_id": self.queue_id,
+                    # Recorded in the node's ledger by the runner as it starts the job.
+                    "reservation": self._reservation(
+                        job, gpu_ids=gpu_ids, attempt=attempt, mode=mode,
+                        kind="lane", run_dir=run_dir,
+                    ),
                     "script_b64": base64.b64encode(
                         build_run_script(
                             job_id=job.id,
@@ -3299,6 +3366,10 @@ class Scheduler:
         """Start one job on one placement, reporting rather than raising."""
         try:
             self._launch(node, job, [int(index) for index in gpu_ids])
+        except LaunchBusy as error:
+            summary.setdefault("busy", []).append({"job": job.id, "error": str(error)})
+            self._renew_tick_lease()
+            return False, []
         except (LaunchRejected, TransportError) as error:
             summary["errors"].append({"job": job.id, "error": str(error)})
             self._renew_tick_lease()
@@ -3628,6 +3699,11 @@ class Scheduler:
                 job, node=node.name, gpu_ids=job.gpu_ids,
                 attempt=job.attempt, allocation_mode=job.allocation_mode,
             ),
+            reservation=self._reservation(
+                job, gpu_ids=job.gpu_ids, attempt=job.attempt,
+                mode=job.allocation_mode, kind="pool",
+            ),
+            seen=self._ledger_seen.get(node.name, ()),
         )
         if launched.pid is None:
             dbm.update_job(self.conn, job.id,

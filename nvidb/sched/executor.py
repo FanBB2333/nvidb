@@ -13,8 +13,9 @@ import json
 import re
 import shlex
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, Optional, Sequence
+from typing import Dict, Iterable, List, Optional, Sequence
 
+from . import ledger as ledger_mod
 from .records import DEFAULT_JOB_ROOT, MANIFEST_NAME, manifest_text, owner_command
 from .transport import Transport, TransportError
 from .termination import build_termination_command
@@ -43,6 +44,14 @@ def _process_guard(pid_expr: str, script_expr: str) -> str:
 
 class LaunchRejected(TransportError):
     """The node proved that this request never reached process creation."""
+
+
+class LaunchBusy(LaunchRejected):
+    """Another queue reserved one of the cards since this queue last looked.
+
+    Nothing is wrong: the placement was planned on a view of the node that is
+    now out of date, and the next pass plans it again.
+    """
 
 
 @dataclass
@@ -84,6 +93,9 @@ class NodeProbe:
     # node could not say. Everything the queue learns about a job is written
     # there, so a filesystem with nothing left is a queue that stops reporting.
     disk_free_mb: Optional[int] = None
+    # Every queue's GPU reservations on the node that still hold, from its
+    # ledger (see `ledger.py`). Only read when asked for.
+    ledger: List[Dict] = field(default_factory=list)
 
 
 def build_run_script(
@@ -237,7 +249,8 @@ def _quoted_manifest(directory_var: str) -> str:
     return f'"{directory_var}/{MANIFEST_NAME}"'
 
 
-def _build_launch_command(run_dir: str, script: str, owner: Optional[str] = None) -> str:
+def _build_launch_command(run_dir: str, script: str, owner: Optional[str] = None,
+                          claim: Optional[str] = None) -> str:
     """Build the remote bootstrap that installs, starts, or adopts ``run.sh``."""
     encoded = base64.b64encode(script.encode("utf-8")).decode("ascii")
     quoted_dir = shlex.quote(run_dir)
@@ -262,6 +275,12 @@ def _build_launch_command(run_dir: str, script: str, owner: Optional[str] = None
             'if [ -f "$d/launch.claimed" ] || [ -f "$d/pid" ] || [ -f "$d/started" ] || [ -f "$d/exit_code" ]; then',
             '  echo "NVIDB_ADOPTED=1"',
             "else",
+            *([
+                # Checked and recorded under the node's ledger lock, before
+                # anything is started, so two queues cannot both take a card.
+                f"  r=$({claim})",
+                '  case "$r" in *NVIDB_BUSY=1*) echo NVIDB_BUSY=1; exit 0;; esac',
+            ] if claim else []),
             '  nvidb_reject() { echo NVIDB_REJECTED=1; exit 1; }',
             f"  printf '%s' {shlex.quote(encoded)} | base64 -d > \"$d/run.sh\" || nvidb_reject",
             '  chmod +x "$d/run.sh" || nvidb_reject',
@@ -356,8 +375,15 @@ class JobExecutor:
         timeout: float = 60.0,
         run_dir: Optional[str] = None,
         manifest: Optional[Dict] = None,
+        reservation: Optional[Dict] = None,
+        seen: Sequence[str] = (),
     ) -> LaunchResult:
-        """Start or recover one attempt; an unconfirmed claim has no pid yet."""
+        """Start or recover one attempt; an unconfirmed claim has no pid yet.
+
+        `reservation` is recorded in the node's ledger as the attempt starts,
+        unless another queue reserved one of its cards that is not in `seen`,
+        the other queues' reservations the placement was planned around.
+        """
         try:
             run_dir = run_dir or self.run_dir(job_id, attempt)
         except TransportError as error:
@@ -376,13 +402,22 @@ class JobExecutor:
             manifest=manifest,
         )
         owner = (manifest or {}).get("owner")
+        claim = (
+            ledger_mod.claim_command(dict(reservation, run_dir=run_dir), seen)
+            if reservation else None
+        )
         result = self.transport.run(
-            _build_launch_command(run_dir, script, owner), timeout=timeout
+            _build_launch_command(run_dir, script, owner, claim), timeout=timeout
         )
         markers = _parse_markers(result.stdout)
         if markers.get("NVIDB_FOREIGN") == 1:
             raise LaunchRejected(
                 f"{self.transport.name}: {run_dir} holds another queue's job"
+            )
+        if markers.get("NVIDB_BUSY") == 1:
+            raise LaunchBusy(
+                f"{self.transport.name}: GPU {','.join(map(str, reservation['gpu_ids']))} "
+                "was just reserved by another queue's job"
             )
         if markers.get("NVIDB_REJECTED") == 1:
             raise LaunchRejected(
@@ -404,12 +439,13 @@ class JobExecutor:
             adopted=markers.get("NVIDB_ADOPTED") == 1,
         )
 
-    def probe(self, specs: Iterable, *, timeout: float = 30.0) -> NodeProbe:
+    def probe(self, specs: Iterable, *, timeout: float = 30.0, ledger: bool = False) -> NodeProbe:
         """Check many jobs, plus the pid→pgid table, in one round trip.
 
         `specs` is an iterable of `(job_id, run_dir)`. The process table lets the
         caller decide which GPU processes belong to this queue and which are
-        someone else's work.
+        someone else's work; with `ledger`, so do the reservations every
+        queue recorded on the node.
         """
         specs = [(int(job_id), run_dir) for job_id, run_dir in specs if run_dir]
 
@@ -452,6 +488,8 @@ class JobExecutor:
             f"df -Pk {self.job_root_expr()} 2>/dev/null || "
             'df -Pk "$HOME" 2>/dev/null || true'
         )
+        if ledger:
+            lines.append(ledger_mod.read_command())
 
         result = self.transport.run("\n".join(lines), timeout=timeout)
         return parse_probe_output(result.stdout)
@@ -545,9 +583,11 @@ def _parse_markers(text: str) -> Dict[str, Optional[int]]:
 
 def parse_probe_output(text: str) -> NodeProbe:
     """Parse the two-section probe payload into structured state."""
-    sections = {PROBE_MARKER: "jobs", PS_MARKER: "ps", DISK_MARKER: "disk"}
+    sections = {PROBE_MARKER: "jobs", PS_MARKER: "ps", DISK_MARKER: "disk",
+                ledger_mod.LEDGER_MARKER: "ledger"}
     probe = NodeProbe()
     section = None
+    reservations: List[str] = []
     for raw_line in (text or "").splitlines():
         line = raw_line.strip()
         if not line:
@@ -593,6 +633,8 @@ def parse_probe_output(text: str) -> NodeProbe:
             pgid = _maybe_int(parts[1])
             if pid is not None and pgid is not None:
                 probe.process_groups[pid] = pgid
+        elif section == "ledger":
+            reservations.append(line)
         elif section == "disk" and probe.disk_free_mb is None:
             # `df -P` guarantees one line per filesystem, with blocks, used and
             # available as fields 2 to 4. Requiring all three to be numbers is
@@ -604,6 +646,7 @@ def parse_probe_output(text: str) -> NodeProbe:
             if None in (blocks, used, available):
                 continue
             probe.disk_free_mb = available // 1024
+    probe.ledger = ledger_mod.parse_entries(reservations)
     return probe
 
 

@@ -286,3 +286,277 @@ def test_a_lane_spool_stays_with_the_queue_that_staged_into_it(tmp_path, holder,
     else:
         assert result.exit_status == 0, result.stderr
         assert not os.path.exists(staged)  # withdrawn: no longer in this queue's window
+
+
+# --- the node's reservation ledger -------------------------------------------------
+
+from nvidb.sched import ledger as ledger_mod  # noqa: E402
+
+
+def _entry(queue_id="0123456789ab", job_id=1, run_dir="/nowhere", gpu_ids=(0,), vram_mb=20480,
+           mode="shared", **extra):
+    entry = ledger_mod.build_entry(
+        queue_id=queue_id, queue_host="lab9", owner=f"{queue_id}/{job_id}/1/-",
+        job_id=job_id, attempt=1, run_dir=run_dir, gpu_ids=list(gpu_ids),
+        vram_mb=vram_mb, mode=mode, kind="pool",
+    )
+    entry.update(extra)
+    return entry
+
+
+def _held(entry, name=None):
+    """The entry as a probe reads it back from a node."""
+    return dict(entry, name=name or f"{entry['queue_id']}-{entry['job_id']}-1.json",
+                pid=entry.get("pid"), pgid=entry.get("pgid"))
+
+
+def _node_shell(command, home):
+    return subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True,
+                          timeout=60, env=dict(os.environ, HOME=str(home)))
+
+
+@posix_only
+def test_a_reservation_holds_until_its_job_finishes(tmp_path):
+    """And then disappears by itself: nothing has to remember to remove it."""
+    home = tmp_path / "home"
+    run_dir = tmp_path / "jobs" / "1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.sh").write_text("sleep 30\n")
+    job = subprocess.Popen(["bash", str(run_dir / "run.sh")])
+    try:
+        (run_dir / "pid").write_text(str(job.pid))
+        claim = _node_shell(ledger_mod.claim_command(_entry(run_dir=str(run_dir)), []), home)
+        assert claim.returncode == 0 and "BUSY" not in claim.stdout, claim.stderr
+        read = _node_shell(ledger_mod.read_command(), home)
+        [held] = ledger_mod.parse_entries(read.stdout.splitlines()[1:])
+        assert (held["job_id"], held["pid"], held["gpu_ids"]) == (1, job.pid, [0])
+    finally:
+        job.kill()
+        job.wait()
+    (run_dir / "exit_code").write_text("137 1")
+    read = _node_shell(ledger_mod.read_command(), home)
+    assert ledger_mod.parse_entries(read.stdout.splitlines()[1:]) == []
+    assert not (home / ".nvidb" / "ledger" / "0123456789ab-1-1.json").exists()
+
+
+@posix_only
+def test_a_reservation_still_being_launched_holds_for_a_while(tmp_path):
+    home = tmp_path / "home"
+    run_dir = tmp_path / "jobs" / "1"
+    run_dir.mkdir(parents=True)
+    _node_shell(ledger_mod.claim_command(_entry(run_dir=str(run_dir)), []), home)
+    read = _node_shell(ledger_mod.read_command(), home)
+    assert len(ledger_mod.parse_entries(read.stdout.splitlines()[1:])) == 1
+    # A launch that never wrote its pid died before starting the job.
+    path = home / ".nvidb" / "ledger" / "0123456789ab-1-1.json"
+    stale = json.loads(path.read_text())
+    stale["at"] -= 3600
+    path.write_text(json.dumps(stale))
+    read = _node_shell(ledger_mod.read_command(), home)
+    assert ledger_mod.parse_entries(read.stdout.splitlines()[1:]) == []
+
+
+@posix_only
+def test_a_claim_is_refused_when_another_queue_took_the_card_unseen(tmp_path):
+    home = tmp_path / "home"
+    theirs = tmp_path / "jobs" / "theirs"
+    theirs.mkdir(parents=True)
+    _node_shell(ledger_mod.claim_command(_entry(run_dir=str(theirs)), []), home)
+    name = "0123456789ab-1-1.json"
+    mine = _entry(queue_id="fedcba987654", job_id=5, run_dir=str(tmp_path / "jobs" / "mine"))
+
+    refused = _node_shell(ledger_mod.claim_command(mine, []), home)
+    assert "NVIDB_BUSY=1" in refused.stdout
+    elsewhere = _node_shell(ledger_mod.claim_command(dict(mine, gpu_ids=[1]), []), home)
+    assert "NVIDB_BUSY" not in elsewhere.stdout
+    planned_around = _node_shell(ledger_mod.claim_command(dict(mine, job_id=6), [name]), home)
+    assert "NVIDB_BUSY" not in planned_around.stdout
+    names = sorted(os.listdir(home / ".nvidb" / "ledger"))
+    assert names == ["0123456789ab-1-1.json", "fedcba987654-5-1.json", "fedcba987654-6-1.json",
+                     "lock"]
+
+
+def test_a_node_without_a_ledger_gets_none_from_being_read(tmp_path):
+    read = _node_shell(ledger_mod.read_command(), tmp_path)
+    assert read.stdout.strip() == ledger_mod.LEDGER_MARKER
+    assert not (tmp_path / ".nvidb").exists()
+
+
+@posix_only
+def test_a_probe_carries_the_ledger(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _node_shell(ledger_mod.claim_command(_entry(run_dir=str(tmp_path)), []), tmp_path / "home")
+    executor = JobExecutor(LocalTransport("here"), job_root=str(tmp_path / "jobs"))
+    assert executor.probe([]).ledger == []  # only read when asked for
+    [held] = executor.probe([], ledger=True).ledger
+    assert held["queue_id"] == "0123456789ab" and held["name"] == "0123456789ab-1-1.json"
+
+
+# --- the scheduler counts other queues' reservations ------------------------------------
+
+def _gpu(scheduler):
+    return dbm.get_node(scheduler.conn, "box").gpus[0]
+
+
+@pytest.fixture
+def shared(tmp_path, cluster):
+    conn = dbm.open_db(tmp_path / "shared.db")
+    sched = make_scheduler(conn, cluster, gpu_mode="shared")
+    yield sched
+    sched.close()
+    conn.close()
+
+
+def test_another_queues_reservation_counts_before_its_job_uses_the_memory(shared, cluster):
+    cluster["box"].ledger.append(_held(_entry(vram_mb=20480)))
+    shared.tick(force=True)
+    assert _gpu(shared).external_mem_mb == 20480
+    job_id = shared.submit("mine", node="box", vram="8G")
+    small = shared.submit("small", node="box", vram="2G")
+    shared.tick(force=True)
+    assert dbm.get_job(shared.conn, job_id).state == "pending"  # 24G card, 20G promised
+    assert dbm.get_job(shared.conn, small).state == "running"
+
+    cluster["box"].ledger.clear()  # their job finished
+    shared.tick(force=True)
+    assert dbm.get_job(shared.conn, job_id).state == "running"
+
+
+def test_another_queues_job_is_charged_its_reservation_once(scheduler, cluster):
+    """What its processes use is part of its reservation, not on top of it."""
+    gpu = cluster["box"].gpus[0]
+    gpu.processes[7001] = 6144
+    cluster["box"].ledger.append(_held(_entry(vram_mb=10240, pid=7001, pgid=7001)))
+    scheduler.tick(force=True)
+    state = _gpu(scheduler)
+    assert state.external_mem_mb == 10240
+    [process] = state.processes
+    assert process.queue == "lab9:1" and process.owner == "queue lab9:1"
+
+    gpu.processes[7001] = 12288  # grown past what it reserved
+    scheduler.tick(force=True)
+    assert _gpu(scheduler).external_mem_mb == 12288
+
+
+def test_its_own_reservations_are_not_counted_twice(scheduler, cluster):
+    scheduler.tick(force=True)
+    job_id = scheduler.submit("mine", node="box", vram="8G")
+    scheduler.tick(force=True)
+    [mine] = cluster["box"].reservations
+    assert (mine["job_id"], mine["vram_mb"], mine["kind"]) == (job_id, 8192, "pool")
+    cluster["box"].ledger.append(_held(dict(mine, pid=None, pgid=None)))
+    scheduler.tick(force=True)
+    assert _gpu(scheduler).external_mem_mb == 0
+
+
+def test_an_exclusive_card_reserved_by_another_queue_is_taken(tmp_path, cluster):
+    conn = dbm.open_db(tmp_path / "queue.db")
+    scheduler = make_scheduler(conn, cluster, gpu_mode="exclusive")
+    try:
+        cluster["box"].ledger.append(_held(_entry(vram_mb=0, mode="exclusive")))
+        scheduler.tick(force=True)
+        job_id = scheduler.submit("mine", node="box")
+        scheduler.tick(force=True)
+        assert dbm.get_job(scheduler.conn, job_id).state == "pending"
+        cluster["box"].ledger.clear()
+        scheduler.tick(force=True)
+        assert dbm.get_job(scheduler.conn, job_id).state == "running"
+    finally:
+        scheduler.close()
+        conn.close()
+
+
+def test_a_card_taken_since_the_probe_is_retried_not_reported(shared, cluster):
+    shared.tick(force=True)
+    cluster["box"].ledger_late.append(_held(_entry(vram_mb=1024)))
+    job_id = shared.submit("mine", node="box", vram="1G")
+    summary = shared.tick(force=True)
+    job = dbm.get_job(shared.conn, job_id)
+    assert job.state == "pending" and job.run_dir is None
+    assert summary.get("busy") and not summary["errors"]
+    assert dbm.list_alerts(shared.conn) == []
+
+    cluster["box"].ledger.extend(cluster["box"].ledger_late)  # now the probe sees it
+    shared.tick(force=True)
+    assert dbm.get_job(shared.conn, job_id).state == "running"
+
+
+def test_a_lane_spec_carries_its_reservation(scheduler, cluster, monkeypatch):
+    runner = cluster.backends["box"].runner
+    staged = []
+    original = runner.sync
+
+    def capture(lane_name, specs, want_runner, lane_config=None):
+        staged.extend(specs)
+        return original(lane_name, specs, want_runner, lane_config)
+
+    monkeypatch.setattr(runner, "sync", capture)
+    scheduler.tick(force=True)
+    job_id = scheduler.submit("mine", lane="box:0", vram="1G")
+    scheduler.tick(force=True)
+    spec = next(spec for spec in staged if spec["job_id"] == job_id)
+    reservation = spec["reservation"]
+    assert spec["queue_id"] == reservation["queue_id"] == scheduler.queue_id
+    assert (reservation["kind"], reservation["gpu_ids"], reservation["vram_mb"]) == ("lane", [0], 1024)
+    assert reservation["run_dir"] == spec["run_dir"]
+
+
+# --- the lane runner waits for another queue's card ---------------------------------------
+
+@posix_only
+def test_the_runner_waits_while_another_queue_holds_its_card(tmp_path):
+    import base64
+
+    home = tmp_path / "home"
+    theirs = tmp_path / "jobs" / "theirs"
+    theirs.mkdir(parents=True)
+    (theirs / "run.sh").write_text("sleep 30\n")
+    other = subprocess.Popen(["bash", str(theirs / "run.sh")])
+    spool = tmp_path / "spool"
+    (spool / "queue").mkdir(parents=True)
+    (spool / "claimed").mkdir()
+    run_dir = str(tmp_path / "jobs" / "mine")
+    try:
+        (theirs / "pid").write_text(str(other.pid))
+        _node_shell(ledger_mod.claim_command(
+            _entry(run_dir=str(theirs), vram_mb=0, mode="exclusive"), []), home)
+        script = build_run_script(job_id=5, job_name="mine", command="echo ran",
+                                  run_dir=run_dir, workdir=None, gpu_ids=[0])
+        reservation = _entry(queue_id="fedcba987654", job_id=5, run_dir=run_dir, vram_mb=0)
+        spec = {"job_id": 5, "lane": "test:0", "seq": 1, "run_dir": run_dir, "gpu_ids": [0],
+                "vram_mb": 0, "reservation": reservation,
+                "script_b64": base64.b64encode(script.encode()).decode()}
+        (spool / "queue" / "000000000001-5.json").write_text(json.dumps(spec))
+        runner = tmp_path / "runner.py"
+        runner.write_text(runner_agent.RUNNER_SCRIPT)
+        command = [sys.executable, "-u", str(runner), str(spool), "test:0", "NVIDB_LANE=test",
+                   "v", "0.05", "1"]
+        env = dict(os.environ, HOME=str(home))
+        log = tmp_path / "runner.log"
+
+        # A runner with work never idles out, so it waits for as long as the card is taken.
+        with open(log, "w") as sink:
+            lane = subprocess.Popen(command, stdout=sink, stderr=sink, env=env)
+        try:
+            deadline = time.time() + 20
+            while "waits" not in log.read_text() and time.time() < deadline:
+                time.sleep(0.05)
+            assert "job 5 waits: GPU 0 is reserved by lab9:1" in log.read_text()
+            time.sleep(0.5)
+            assert not os.path.exists(run_dir), log.read_text()
+
+            other.kill()
+            other.wait()
+            (theirs / "exit_code").write_text("137 1")
+            assert lane.wait(timeout=30) == 0, log.read_text()
+        finally:
+            if lane.poll() is None:
+                lane.kill()
+                lane.wait()
+        assert open(os.path.join(run_dir, "stdout.log")).read().strip() == "ran"
+        recorded = json.loads((home / ".nvidb" / "ledger" / "fedcba987654-5-1.json").read_text())
+        assert recorded["run_dir"] == run_dir and recorded["kind"] == "pool"
+    finally:
+        if other.poll() is None:
+            other.kill()
+            other.wait()

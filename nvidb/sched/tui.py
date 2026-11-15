@@ -2293,7 +2293,8 @@ class QueueTUI:
                     (pad_display(fit_display(entry.name or str(entry.pid), 26), 26) + "  ", None),
                     (pad_display(fit_display(entry.username or '-', 10), 10) + "  ", "bright_black"),
                 ]
-            owner = entry.owner if entry.managed else "unmanaged"
+            # Another queue's job is named: the card is not simply "taken".
+            owner = entry.owner if entry.managed or entry.queue else "unmanaged"
             lines.append(self._compose([*columns, (owner, "cyan" if entry.managed else "yellow")], width))
         return lines
 
