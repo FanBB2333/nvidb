@@ -365,3 +365,28 @@ def test_the_tui_node_view_refuses_changes(root):
     finally:
         worker.stop()
         worker.join(timeout=5)
+
+
+def test_a_cancelled_running_job_reads_as_cancelled_on_its_node(root):
+    executor = JobExecutor(LocalTransport("here"), job_root=root)
+    launched = executor.launch(job_id=40, job_name="victim", command="sleep 30",
+                               node_name="here", manifest=_manifest(id=40))
+    deadline = time.time() + 10
+    while not os.path.exists(os.path.join(launched.run_dir, "started")) and time.time() < deadline:
+        time.sleep(0.05)
+    assert executor.terminate(run_dir=launched.run_dir, pid=launched.pid, pgid=launched.pgid)
+    _wait_finished(launched.run_dir)
+    [record] = records.scan(root)
+    assert (record.state, record.exit_code) == ("cancelled", 143)
+
+
+def test_reaping_a_closed_record_does_not_claim_a_cancellation(root):
+    executor = JobExecutor(LocalTransport("here"), job_root=root)
+    launched = executor.launch(job_id=41, job_name="leftover", command="sleep 30",
+                               node_name="here")
+    deadline = time.time() + 10
+    while not os.path.exists(os.path.join(launched.run_dir, "started")) and time.time() < deadline:
+        time.sleep(0.05)
+    assert executor.reap(run_dir=launched.run_dir, pid=launched.pid, pgid=launched.pgid)
+    _wait_finished(launched.run_dir)
+    assert not os.path.exists(os.path.join(launched.run_dir, "cancelled"))

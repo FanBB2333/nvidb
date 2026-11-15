@@ -2156,6 +2156,13 @@ class Scheduler:
             reason=reason,
         )
 
+    # Orphans the user called off. Their node's own record should say so too,
+    # instead of showing the TERM that finally stopped them as a failure.
+    _CANCELLED_ORPHANS = (
+        "cancelled while unreachable",
+        "started by the lane runner after being cancelled",
+    )
+
     def _reap_orphans(
         self, node: Node, backend: NodeBackend, summary: Dict[str, Any]
     ) -> None:
@@ -2175,6 +2182,7 @@ class Scheduler:
                     run_dir=orphan["run_dir"],
                     pid=orphan["pid"],
                     pgid=orphan["pgid"],
+                    mark_cancelled=orphan["reason"] in self._CANCELLED_ORPHANS,
                 )
             except TransportError:
                 continue  # still unreachable; the row keeps it on the list
@@ -3015,7 +3023,8 @@ class Scheduler:
             return
         try:
             killed = self.backend(node).executor.reap(
-                run_dir=run_dir, pid=int(pid), pgid=int(pid)
+                run_dir=run_dir, pid=int(pid), pgid=int(pid),
+                mark_cancelled=job.state == "cancelled",
             )
         except TransportError:
             dbm.add_orphan(

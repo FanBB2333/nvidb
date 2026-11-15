@@ -326,6 +326,8 @@ def test_a_job_cancelled_during_an_outage_is_killed_when_the_node_returns(
     summary = scheduler.tick(force=True)
 
     assert cluster["small-node"].reaped == [job_id]
+    # The node's own record learns it was a cancel, not a crash.
+    assert cluster["small-node"].cancel_marked == [job_id]
     assert cluster["small-node"].jobs[job_id]["alive"] is False
     assert dbm.list_orphans(scheduler.conn) == []
     assert summary["reaped"] == [
@@ -632,6 +634,8 @@ def test_old_timeout_correction_is_scoped_to_its_attempt(scheduler, cluster, new
         if not cancelled:
             assert current.result == {"old": True}
     assert not dbm.list_orphans(scheduler.conn)
+    if not cancelled:
+        assert cluster["small-node"].cancel_marked == []  # a timeout is not a cancel
 
 
 def test_requeue_unholds_jobs_beyond_the_lane_window_without_dropping_dependencies(scheduler):

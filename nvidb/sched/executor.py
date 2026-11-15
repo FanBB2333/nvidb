@@ -438,6 +438,7 @@ class JobExecutor:
         pgid: Optional[int] = None,
         grace: int = 5,
         timed_out: bool = False,
+        mark_cancelled: bool = False,
     ) -> bool:
         """Kill a process left behind by a job whose record is already final.
 
@@ -452,6 +453,15 @@ class JobExecutor:
             command = build_termination_command(
                 run_dir, pid=pid, pgid=pgid, grace=grace, timed_out=timed_out,
             )
+            if mark_cancelled:
+                # Left for the node's own records, which otherwise see only
+                # the exit status a TERM produces and call it a failure. A
+                # job that already published its status keeps it.
+                command = (
+                    f"d={shlex.quote(run_dir)}; "
+                    '[ -f "$d/exit_code" ] || { : > "$d/cancelled"; } 2>/dev/null; '
+                    + command
+                )
             failure = "could not stop job"
         else:
             # Resolve and stop an unconfirmed attempt under its launch lock.
@@ -477,8 +487,8 @@ class JobExecutor:
         pgid: Optional[int] = None,
         grace: int = 5,
     ) -> bool:
-        """Stop a live job after verifying that the pid still belongs to it."""
-        return self.reap(run_dir=run_dir, pid=pid, pgid=pgid, grace=grace)
+        """Cancel a live job after verifying that the pid still belongs to it."""
+        return self.reap(run_dir=run_dir, pid=pid, pgid=pgid, grace=grace, mark_cancelled=True)
 
     def read_log(
         self, run_dir: str, *, stream: str = "stdout", lines: int = 200

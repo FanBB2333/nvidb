@@ -826,6 +826,7 @@ def test_a_job_started_after_it_was_cancelled_is_stopped(scheduler, cluster):
     scheduler.tick(force=True)
 
     assert job_id in cluster["box"].reaped
+    assert job_id in cluster["box"].cancel_marked
 
 
 def test_a_lane_with_no_work_gets_no_resident_process(scheduler, cluster):

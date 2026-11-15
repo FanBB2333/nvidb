@@ -66,6 +66,8 @@ class FakeNode:
         self.killed: List[int] = []
         # Jobs whose leftover process was cleaned up after the fact.
         self.reaped: List[int] = []
+        # Jobs a reap was asked to leave a `cancelled` marker for.
+        self.cancel_marked: List[int] = []
         # Free space where jobs are written; None when the node cannot say.
         self.disk_free_mb: Optional[int] = 100_000
         self._next_pid = 1000
@@ -292,12 +294,14 @@ class FakeExecutor:
         probe.disk_free_mb = self.node.disk_free_mb
         return probe
 
-    def reap(self, *, run_dir, pid, pgid=None, grace=5):
+    def reap(self, *, run_dir, pid, pgid=None, grace=5, mark_cancelled=False):
         if not self.node.online:
             raise TransportError(f"{self.node.name}: unreachable")
         for job_id, record in self.node.jobs.items():
             if (pid and record["pid"] != pid) or record["run_dir"] != run_dir:
                 continue
+            if mark_cancelled:
+                self.node.cancel_marked.append(job_id)
             if not record["alive"]:
                 return False
             record["alive"] = False
