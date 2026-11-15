@@ -940,6 +940,18 @@ def _render_pools(pools: Sequence[Dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+def cmd_role(args) -> int:
+    """What this machine is to nvidb. Read from this machine alone."""
+    from . import role as role_mod
+
+    view = role_mod.report(db_path=args.db_path, root=args.root)
+    if args.json:
+        _print_json(view)
+    else:
+        print(role_mod.render(view))
+    return 0
+
+
 def cmd_pools(args) -> int:
     with closing(_open(args)) as scheduler:
         _refresh(scheduler, args)
@@ -2023,6 +2035,17 @@ def _register_queue_parsers(subparsers) -> None:
     keeper_managers.add_argument("--shell", action="store_true", help="Install the portable shell supervisor")
     keeper.add_argument("-n", "--number", type=int, default=50, help="Log lines to show")
 
+    role = _add_command(
+        queue_sub, "role", cmd_role,
+        help="Show what this machine is to nvidb: its own queue, where queue "
+             "commands go, and whose jobs run here",
+    )
+    role.add_argument(
+        "--root", default=None,
+        help="Job root to read this machine's records from "
+             "(default: this machine's queue.job_root, ~/.nvidb/jobs)",
+    )
+
     events = _add_command(queue_sub, "events", cmd_events, help="Replay the queue event log")
     events.add_argument("--since", type=int, default=None, help="Only events after this id")
     events.add_argument("--job", type=int, default=None, help="Only events for this job")
@@ -2464,8 +2487,9 @@ def _forward_to_queue_host(target: Dict[str, Any], args) -> int:
 def dispatch(args) -> int:
     """Run the handler argparse selected, or report a usable error."""
     quiet_transport_logging()
-    # The node-local view describes this machine, so it is never forwarded.
-    if not args.local and not getattr(args, "here", False):
+    # The node-local view and `queue role` describe this machine, so they are
+    # never forwarded.
+    if not args.local and not getattr(args, "here", False) and args.func is not cmd_role:
         target = remote_mod.load_target()
         if target is not None:
             try:

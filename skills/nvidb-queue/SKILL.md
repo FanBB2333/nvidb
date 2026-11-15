@@ -322,7 +322,10 @@ Per GPU: `mem_used_mb` / `mem_total_mb` / `mem_used_percent` and `util_percent`
 describe the card itself; `external_mem_mb` (+ `external_procs`) is what the
 queue does not manage, `queue_mem_mb` is what its own jobs hold right now, and
 `reserved_mb` is what it has promised them. `processes[]` names them all, each
-with `managed` and, when the queue started it, `job_id`.
+with `managed` and, when the queue started it, `job_id`. Another machine's
+queue may share the node: its jobs' processes carry `queue` (`host:id`), and
+`external_mem_mb` charges each of its reservations in full until the job grows
+into it.
 
 **Read `util_percent` and `external_mem_mb` before telling the user a machine is
 free.** A GPU at 99% utilisation with no queue jobs on it is busy with the
@@ -333,6 +336,22 @@ Some GPUs report `"attribution": "blind"`: their driver (WSL) accounts for none
 of the memory in use, either naming no processes or naming them without memory
 figures. The foreign/queue split there is inferred from reservations, not
 measured, so treat it as approximate.
+
+## Jobs that ran on this machine
+
+When this session runs on a GPU node, `--here` lists what ran on it, whichever
+machine's queue launched it. It reads the node's own job directories; no
+database, no network:
+
+```bash
+nvidb job ls --here --json
+nvidb job show --here 12 --json   # add --queue <host or id> if two queues used id 12
+nvidb job logs --here 12 -n 100
+```
+
+It is read-only: cancel or change a job through the queue that launched it
+(`queue_host` in the JSON). `nvidb queue role --json` says which queue this
+machine's commands use and which queues run jobs here.
 
 ## Managing
 

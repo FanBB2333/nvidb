@@ -565,10 +565,20 @@ to the first/last help page.
 
 Nothing is installed. A generated `run.sh` is delivered over SSH and started
 with `setsid`, so the job outlives the client that launched it. Each job keeps a
-directory on its node (`~/.nvidb/jobs/<id>/` by default) holding the script,
-`stdout.log`, `stderr.log`, its pid, and the exit status with the time it
-finished. Every later interaction — checking liveness, reading output, killing a
-job — is a single shell round trip.
+directory on its node holding the script, `stdout.log`, `stderr.log`, its pid,
+the exit status with the time it finished, and `job.json`: a manifest naming
+the queue that launched the job and what was asked for (name, note, submitter,
+GPUs, reservation, submit time). A job its user cancelled also gets a
+`cancelled` marker, so the node can tell a cancel from a crash. Every later
+interaction — checking liveness, reading output, killing a job — is a single
+shell round trip.
+
+The directory is `~/.nvidb/jobs/q-<queue id>/<id>/` by default (a later attempt
+adds `-attempt-<n>`). Job ids only mean something inside one queue, so each
+queue keeps its jobs, and its lanes' spools under `~/.nvidb/lanes/`, in a
+directory of its own. A queue that launched jobs before queues had their own
+directories keeps the flat `~/.nvidb/jobs/<id>/`, where its older processes
+still look.
 
 Tuning lives under `queue:` in `config.yml`; see
 [config.example.yml](../config.example.yml) for the full set of keys.
@@ -676,8 +686,83 @@ Each snapshot is checked with `PRAGMA quick_check` before its complete temporary
 database is atomically published without replacing an existing path.
 `nvidb queue status --json` includes `last_backup_at`.
 
+## Every machine is a queue host and a node
+
+Nothing makes a machine a queue host. Whichever machine runs a queue command
+uses its own queue — the `queue.db` there, scheduling onto the servers its own
+queue.yml lists — unless `remote:` forwards its commands to another machine's.
+A machine is also a node of every queue that launches jobs on it. So a GPU
+server can schedule onto itself and onto other servers while a laptop keeps
+scheduling onto the same server. `nvidb queue role` shows all three for the
+machine it runs on, from that machine alone:
+
+```bash
+nvidb queue role          # own queue, where queue commands go, whose jobs run here
+nvidb queue role --json
+```
+
+### A node's own history
+
+A node can say what ran on it without any queue's database: the manifests and
+files in its job directories are enough. `--here` reads them, with no network
+and no database:
+
+```bash
+nvidb job ls --here                 # every job that ran here, whichever queue launched it
+nvidb job ls --here --queue laptop  # one queue's jobs, by host name or queue id prefix
+nvidb job show --here 12            # --queue / --attempt when the id is ambiguous
+nvidb job logs --here 12 -n 100
+nvidb queue tui --here              # the same in the TUI
+```
+
+The QUEUE column names a queue by its host; two queues on one host also show
+the start of their id. Jobs from before manifests existed are listed from what
+their files still say, with `?` as their queue. The view is read-only: change a
+job through the queue that launched it.
+
+### Several queues on one node
+
+Queues that schedule onto the same GPUs have to see each other's reservations,
+not only each other's processes: a job that has been placed but has not yet
+allocated its memory is invisible to NVML. Every GPU reservation is therefore
+also recorded on its node, in `~/.nvidb/ledger/`, whichever queue made it.
+
+- A queue's probe reads the ledger and counts other queues' reservations as
+  taken: in full until their jobs grow into them, and as an occupied card in
+  exclusive mode. `queue nodes --procs` names such a process
+  `queue <host>:<id>`.
+- A launch is checked against the ledger, under a node-wide lock, just before
+  it starts. If another queue reserved one of its cards after the probe that
+  planned it, the launch is refused as busy and planned again on the next pass.
+  That is not a failure and raises no alert.
+- A lane runner waits while another queue's reservation leaves its card no
+  room, and records its own job in the ledger as it starts it.
+- An entry holds while its job runs or is still being launched. Nothing has to
+  remove it: whoever reads the ledger next drops the entries whose jobs ended.
+
+Where two queues still meet in one directory — two queues that both kept the
+flat layout, or a copy of a queue database scheduling beside the original — a
+directory whose manifest names another queue's job is never adopted, replaced
+or credited. The launch fails, a job found in such a directory fails with a
+message saying so, and a lane spool stays with the queue that first staged
+into it.
+
+`max_jobs_per_gpu` counts a queue's own jobs only, and jobs launched by an nvidb
+without the ledger are seen through NVML alone, as before.
+
 ---
 ## Upgrade notes
+
+### Upgrading past 1.10.1: queues that share nodes
+
+No migration step. On first open, a queue database records its identity and
+where it keeps its files on nodes: a queue that has launched jobs keeps the
+flat layout, a new one gets `q-<id>` directories. Restart whatever still runs
+the old code against the queue after upgrading — the keeper or daemon, and any
+`nvidb job wait` — since older processes neither write manifests nor read the
+ledger. The lane runner changed, so the first scheduler pass replaces each
+running runner the usual way: the old one stops dispatching, and its running
+jobs keep running and are adopted by the new one.
 
 ### Upgrading to 1.10.1
 

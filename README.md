@@ -24,6 +24,8 @@ One terminal for every NVIDIA GPU you can SSH to — monitor them, log them, and
 - **A GPU job queue without a daemon.** `nvidb job submit --vram 20G -- python train.py`
   waits until a card has room, runs the job detached on the node, and reports back.
   Per-GPU lanes, `--after` dependencies, pools, priorities, notes and live progress included.
+  Any machine can schedule onto any other, several queues can share a node, and every
+  node keeps its own job history (`nvidb job ls --here`).
 - **Logs and a web dashboard.** `nvidb log` records sessions to SQLite;
   `nvidb web` charts them and shows the live cluster in the browser.
 - **Built for scripts and agents.** Queue commands speak `--json`, and

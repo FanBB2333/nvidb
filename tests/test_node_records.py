@@ -402,3 +402,82 @@ def test_two_queues_on_one_host_are_told_apart_in_a_listing():
         "7c4b527b9281": "laptop:7c4b", "0ed9f74c2906": "laptop:0ed9",
         "aaaa00000000": "lab1", None: "?",
     }
+
+
+# --- queue role ---------------------------------------------------------------
+
+from nvidb.sched import ledger as ledger_mod  # noqa: E402
+from nvidb.sched import remote as remote_role_mod  # noqa: E402
+from nvidb.sched import role as role_mod  # noqa: E402
+
+
+@pytest.fixture
+def machine(tmp_path, monkeypatch):
+    """A machine of its own: home, queue settings, and no keeper to ask about."""
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    queue_yml = tmp_path / "queue.yml"
+    queue_yml.write_text("servers:\n  - {hostname: 192.0.2.2, username: me, nickname: lab2}\n")
+    monkeypatch.setenv("NVIDB_QUEUE_CONFIG", str(queue_yml))
+    monkeypatch.setattr(role_mod.keeper_mod, "status",
+                        lambda: {"installed": True, "running": False})
+    return tmp_path
+
+
+def test_a_machine_without_a_queue_yet_is_told_so_and_gets_none(machine):
+    db_path = machine / "queue.db"
+    view = role_mod.report(db_path=str(db_path), root=str(machine / "jobs"))
+    assert view["queue"]["exists"] is False and view["queue"]["nodes"] == ["lab2"]
+    assert not db_path.exists()
+    text = role_mod.render(view)
+    assert "none yet" in text and "installed, not running" in text
+
+
+def test_role_names_the_queue_where_commands_go_and_whose_jobs_ran_here(machine, monkeypatch):
+    conn = dbm.open_db(machine / "queue.db")
+    queue_id = dbm.queue_id(conn)
+    dbm.insert_job(conn, name="x", command="true")
+    conn.close()
+    root = str(machine / "jobs")
+    os.makedirs(root)
+    _two_queues(root)
+    with open(machine / "queue.yml", "a") as handle:
+        handle.write("remote: {host: lab1, username: me}\n")
+    monkeypatch.delenv(remote_role_mod.NO_REMOTE_ENV, raising=False)
+    run_dir = os.path.join(root, "q-aaaaaaaaaaaa", "3")
+    os.remove(os.path.join(run_dir, "exit_code"))
+    job = subprocess.Popen(["bash", "-c", f"exec -a 'bash {run_dir}/run.sh' sleep 30"])
+    try:
+        with open(os.path.join(run_dir, "pid"), "w") as handle:
+            handle.write(str(job.pid))
+        entry = ledger_mod.build_entry(
+            queue_id="aaaaaaaaaaaa", queue_host="lab1", owner="aaaaaaaaaaaa/3/1/-", job_id=3,
+            attempt=1, run_dir=run_dir, gpu_ids=[0], vram_mb=8192, mode="shared", kind="lane")
+        subprocess.run(["/bin/sh", "-c", ledger_mod.claim_command(entry, [])], check=True)
+
+        view = role_mod.report(db_path=str(machine / "queue.db"), root=root)
+    finally:
+        job.kill()
+        job.wait()
+
+    assert (view["queue"]["id"], view["queue"]["layout"]) == (queue_id, "queue")
+    assert view["queue"]["jobs"] == {"pending": 1}
+    assert view["queue"]["job_root"] == f".nvidb/jobs/q-{queue_id}"
+    assert view["remote"] == {"host": "lab1", "port": None, "username": "me"}
+    groups = {group["id"]: (group["jobs"], group["active"]) for group in view["node"]["queues"]}
+    assert groups == {None: (1, 0), "aaaaaaaaaaaa": (1, 1)}
+    [held] = view["node"]["reservations"]
+    assert ledger_mod.label(held) == "lab1:3"
+    text = role_mod.render(view)
+    assert f"own queue  {queue_id}" in text and "go to me@lab1" in text
+    assert "GPU 0  lab1:3  8.0G  shared  lane" in text
+
+
+def test_queue_role_is_never_forwarded(parser, machine, monkeypatch, capsys):
+    monkeypatch.setattr(remote_role_mod, "load_target", lambda *a: pytest.fail("forwarded"))
+    monkeypatch.setattr(role_mod, "_remote", lambda cfg: None)
+    argv = ["queue", "role", "--json", "--db-path", str(machine / "queue.db"),
+            "--root", str(machine / "jobs")]
+    assert sched_cli.dispatch(parser.parse_args(argv)) == 0
+    assert json.loads(capsys.readouterr().out)["host"] == records.host_label()
