@@ -1872,6 +1872,7 @@ SHARED_DEFAULTS = {
     "json": False,
     "db_path": None,
     "local": False,
+    "remote": None,
     "tick": False,
     "no_tick": False,
 }
@@ -1891,6 +1892,11 @@ def _add_command(sub, name: str, func, *, json_flag: bool = True, **kwargs) -> a
         action="store_true",
         default=argparse.SUPPRESS,
         help="Use this machine's own queue even when a remote queue host is configured",
+    )
+    parser.add_argument(
+        "--remote", default=argparse.SUPPRESS, metavar="HOST",
+        help=("Run this one command on another machine, against its own queue: a server "
+              "nickname from the nvidb config, or any ssh host"),
     )
     parser.set_defaults(func=func)
     return parser
@@ -2506,9 +2512,30 @@ def _forward_to_queue_host(target: Dict[str, Any], args) -> int:
     )
 
 
+def _forward_to_named_host(args) -> int:
+    """`--remote HOST`: this one command, on that machine, against its own
+    queue - `--here` views and `queue role` included, since naming the
+    machine is asking about it."""
+    if args.local or args.db_path:
+        return _error("--remote runs the command on another machine; drop --local and --db-path",
+                      as_json=args.json)
+    try:
+        target = remote_mod.adhoc_target(args.remote)
+    except (ValueError, OSError) as error:
+        return _error(str(error), as_json=args.json)
+    try:
+        return _forward_to_queue_host(target, args)
+    except KeyboardInterrupt:
+        return 130
+
+
 def dispatch(args) -> int:
     """Run the handler argparse selected, or report a usable error."""
     quiet_transport_logging()
+    # Only a host name: the monitor's own `nvidb --remote` is a plain switch
+    # that may reach this namespace as True.
+    if isinstance(getattr(args, "remote", None), str):
+        return _forward_to_named_host(args)
     # The node-local view and `queue role` describe this machine, so they are
     # never forwarded.
     if not args.local and not getattr(args, "here", False) and args.func is not cmd_role:

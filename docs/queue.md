@@ -763,6 +763,28 @@ nvidb queue role          # own queue, where queue commands go, whose jobs run h
 nvidb queue role --json
 ```
 
+`--remote HOST` runs one queue or job command on another machine instead,
+against that machine's own queue, without changing where this machine's
+commands normally go:
+
+```bash
+nvidb queue status --remote lab1 --no-tick   # lab1's own queue, read only
+nvidb job ls --here --remote lab1            # what ran on lab1, and what its node agents hold
+nvidb queue role --remote lab1               # what lab1 is to nvidb
+nvidb queue tui --remote lab1
+```
+
+HOST is a server's nickname or hostname from this machine's nvidb config,
+reached with that entry's port, user, `identityfile` and `proxyjump`, or else
+anything `ssh` accepts, such as an alias from `~/.ssh/config`. The nvidb run
+over there is the entry's `nvidb:` path when it has one, else the one on the
+non-interactive PATH, else the one that machine's queue keeper runs; a machine
+with none of these says so. It is the same CLI, so the output and exit code are
+what the command gives on that machine, from the nvidb version installed there:
+a `--here` view lists what node agents hold only from this version on. Without
+`--no-tick`, the command ticks that machine's queue just as it would if typed
+there. `--remote` cannot be combined with `--local` or `--db-path`.
+
 ### A node's own history
 
 A node can say what ran on it without any queue's database: the manifests and

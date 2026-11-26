@@ -19,6 +19,7 @@ import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from .. import config as nvidb_config
+from ..ssh_proxy import normalize_proxyjump
 from . import keeper as keeper_mod
 from .identity import default_submitter
 from .transport import MAX_INLINE_COMMAND_BYTES
@@ -27,8 +28,10 @@ from .transport import MAX_INLINE_COMMAND_BYTES
 # plain command instead of looping forever.
 NO_REMOTE_ENV = "NVIDB_QUEUE_NO_REMOTE"
 
-# Flags that mean something here and nothing there.
-_LOCAL_ONLY_FLAGS = ("--db-path", "--local")
+# Flags that mean something here and nothing there; the ones in
+# _LOCAL_VALUE_FLAGS take the next token with them.
+_LOCAL_ONLY_FLAGS = ("--db-path", "--local", "--remote")
+_LOCAL_VALUE_FLAGS = ("--db-path", "--remote")
 
 # Stands in for the remote path of a locally-read `--script` file until the
 # command line is assembled, since that one argument must reach the far side as
@@ -42,6 +45,10 @@ def load_target(cfg: Optional[dict] = None) -> Optional[Dict[str, Any]]:
         return None
     if cfg is None:
         cfg = nvidb_config.load_queue_config()
+    return _configured_target(cfg)
+
+
+def _configured_target(cfg: dict) -> Optional[Dict[str, Any]]:
     raw = cfg.get("remote")
     if raw is None:
         raw = (cfg.get("queue") or {}).get("remote")
@@ -62,6 +69,55 @@ def load_target(cfg: Optional[dict] = None) -> Optional[Dict[str, Any]]:
         "nvidb_home": raw.get("nvidb_home"),
         "ssh_options": [str(option) for option in (raw.get("ssh_options") or [])],
     }
+
+
+def adhoc_target(name: str) -> Dict[str, Any]:
+    """The machine `--remote NAME` runs one command on, and how to reach it.
+
+    NAME is a server of this machine's nvidb configuration - its nickname or
+    hostname, reached with that entry's port, user, key and proxyjump - or
+    else anything ssh accepts, such as an alias from ~/.ssh/config. The
+    command runs against that machine's own queue. Its nvidb is the entry's
+    `nvidb:` when given, else the one on its PATH, else the one its queue
+    keeper runs: a non-interactive shell rarely has a conda environment on
+    its PATH, and a queue host's keeper always names its nvidb.
+    """
+    name = str(name or "").strip()
+    if not name:
+        raise ValueError("--remote needs a machine: a server nickname or an ssh host")
+    configured = _configured_target(nvidb_config.load_queue_config())
+    if configured is not None and configured["host"] == name:
+        return configured
+    entry = _server_entry(name)
+    if entry is None:
+        return {"host": name, "port": None, "username": None, "nvidb": None,
+                "keeper": "off", "nvidb_home": None, "ssh_options": []}
+    options = []
+    jump = normalize_proxyjump(entry.get("proxyjump"))
+    if jump:
+        options.append(f"ProxyJump={jump}")
+    if entry.get("identityfile"):
+        options.append(f"IdentityFile={os.path.expanduser(str(entry['identityfile']))}")
+    port = entry.get("port")
+    return {
+        "host": str(entry.get("hostname") or name),
+        "port": int(port) if port else None,
+        "username": entry.get("username") or None,
+        "nvidb": entry.get("nvidb") or None,
+        "keeper": "off",
+        "nvidb_home": entry.get("nvidb_home"),
+        "ssh_options": options,
+    }
+
+
+def _server_entry(name: str) -> Optional[dict]:
+    """The configured server called `name`, from the queue's list first."""
+    for cfg in (nvidb_config.load_queue_config(), nvidb_config.load_config()):
+        for server in (cfg or {}).get("servers") or []:
+            if isinstance(server, dict) and name in (
+                    str(server.get("nickname") or ""), str(server.get("hostname") or "")):
+                return server
+    return None
 
 
 def split_command(argv: Sequence[str]) -> Tuple[List[str], List[str]]:
@@ -85,9 +141,7 @@ def _strip_local_flags(head: Sequence[str]) -> List[str]:
             skip = False
             continue
         if token in _LOCAL_ONLY_FLAGS:
-            # --local takes no value; --db-path does. Only the latter consumes
-            # the next token.
-            skip = token == "--db-path"
+            skip = token in _LOCAL_VALUE_FLAGS
             continue
         if any(token.startswith(f"{flag}=") for flag in _LOCAL_ONLY_FLAGS):
             continue
@@ -192,14 +246,18 @@ def build_command(
             f"printf '%s' {shlex.quote(encoded)} | base64 -d > \"$nvidb_script\""
         )
 
+    if target.get("nvidb"):
+        nvidb = shlex.quote(str(target["nvidb"]))
+    else:
+        lines.extend(_find_nvidb(target.get("nvidb_home")))
+        nvidb = '"$nvidb_bin"'
+
     env = [f"{NO_REMOTE_ENV}=1"]
     if head[:2] == ["job", "submit"]:
         env.append(f"NVIDB_SUBMITTER={shlex.quote(default_submitter())}")
     if target.get("nvidb_home"):
         env.append(f"NVIDB_HOME={shlex.quote(str(target['nvidb_home']))}")
-    command = " ".join(
-        [*env, shlex.quote(str(target["nvidb"])), *[_quote(token) for token in [*head, *tail]]]
-    )
+    command = " ".join([*env, nvidb, *[_quote(token) for token in [*head, *tail]]])
 
     if script_text is None:
         lines.append(command)
@@ -211,6 +269,28 @@ def build_command(
         lines.append('rm -f "$nvidb_script"')
         lines.append("exit $nvidb_rc")
     return "\n".join(lines)
+
+
+def _find_nvidb(nvidb_home: Optional[str]) -> List[str]:
+    """Shell lines leaving the far side's nvidb in $nvidb_bin, or failing."""
+    keeper = (
+        shlex.quote(f"{str(nvidb_home).rstrip('/')}/{keeper_mod.SCRIPT_NAME}")
+        if nvidb_home else f'"$HOME/.nvidb/{keeper_mod.SCRIPT_NAME}"'
+    )
+    return [
+        "nvidb_bin=$(command -v nvidb 2>/dev/null) || nvidb_bin=",
+        f"nvidb_keeper_script={keeper}",
+        'if [ -z "$nvidb_bin" ] && [ -f "$nvidb_keeper_script" ]; then',
+        # The keeper script records the nvidb it runs, shell-quoted.
+        '  nvidb_bin=$(sed -n "s/^DEFAULT_NVIDB=//p" "$nvidb_keeper_script" | head -n 1)',
+        "  case \"$nvidb_bin\" in \\'*\\') nvidb_bin=${nvidb_bin#\\'}; nvidb_bin=${nvidb_bin%\\'} ;; esac",
+        "fi",
+        'if [ -z "$nvidb_bin" ] || [ ! -x "$nvidb_bin" ]; then',
+        "  printf '%s\\n' \"error: no nvidb found on $(hostname): none on PATH and no queue"
+        " keeper here names one; give its path as nvidb: on the server's entry\" >&2",
+        "  exit 127",
+        "fi",
+    ]
 
 
 def ssh_argv(target: Dict[str, Any], command: str, *, tty: bool = False) -> List[str]:

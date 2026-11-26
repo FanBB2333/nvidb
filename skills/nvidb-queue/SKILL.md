@@ -201,7 +201,12 @@ When a lane is not moving and you want to know whether the node's side is alive:
 nvidb queue lane lab1:0 runner --json       # up? what is it running? what is on the node?
 nvidb queue lane lab1:0 runner restart      # never touches the jobs it started
 nvidb job ls --here                         # on the node: what it holds and runs
+nvidb job ls --here --remote lab1           # the same, asked from here
 ```
+
+`--remote HOST` runs any queue or job command on another machine against that
+machine's own queue (`nvidb queue status --remote lab1 --no-tick`), without
+changing where this machine's commands go.
 
 Editing, reordering or cancelling a job the node already holds changes it on
 the node first; if the node started it a moment before, the change is refused
