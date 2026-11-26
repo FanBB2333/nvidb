@@ -240,6 +240,48 @@ def test_job_logs_here_reads_the_node_files(parser, root, no_queue, capsys):
     assert capsys.readouterr().out.endswith("line 9\n")
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+def test_here_shows_what_this_nodes_agent_holds_and_has_not_started(
+        parser, tmp_path, no_queue, monkeypatch, capsys):
+    from nvidb.sched import node_agent
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    run_dir = str(home / ".nvidb" / "jobs" / "q-abc123def456" / "7")
+    manifest = _manifest(id=7, name="queued eval")
+    script = build_run_script(job_id=7, job_name="queued eval", command="python eval.py",
+                              run_dir=run_dir, workdir=None, gpu_ids=[0], manifest=manifest)
+    spec = {"job_id": 7, "attempt": 1, "run_dir": run_dir, "owner": manifest["owner"],
+            "name": "queued eval", "lane": "lab1:0", "seq": 1, "gpus": 1, "gpu_ids": [0],
+            "script_sha256": node_agent.script_digest(script)}
+    sync = node_agent.build_sync_command(
+        node_name="lab1", spool_root=".nvidb/spool/q-abc123def456", queue_id="abc123def456",
+        specs=[spec], deps={}, scripts={"7-1": script}, config={}, want_agent=False,
+        python_exe=sys.executable)
+    subprocess.run(["/bin/sh", "-c", sync], check=True, timeout=60,
+                   env=dict(os.environ, HOME=str(home)))
+    spool = home / ".nvidb" / "spool" / "q-abc123def456" / node_agent.node_slug("lab1")
+    (spool / "state.json").write_text(json.dumps({"waiting": {"7": "waits for job 6"}}))
+
+    assert sched_cli.dispatch(parser.parse_args(["job", "ls", "--here", "--json"])) == 0
+    [job] = json.loads(capsys.readouterr().out)["jobs"]
+    assert (job["id"], job["state"], job["name"], job["queue_id"]) == (
+        7, "pending", "queued eval", "abc123def456")
+    assert job["progress"] == "waits for job 6"
+    assert sched_cli.dispatch(parser.parse_args(["job", "show", "7", "--here"])) == 0
+    assert "python eval.py" in capsys.readouterr().out
+
+    # Once started it is listed from its job directory, once.
+    os.makedirs(run_dir)
+    _finished_dir(os.path.dirname(run_dir), "7-attempt-2")  # an unrelated later attempt
+    with open(os.path.join(run_dir, "pid"), "w") as handle:
+        handle.write("1\n")
+    assert sched_cli.dispatch(parser.parse_args(["job", "ls", "--here", "--json"])) == 0
+    listed = json.loads(capsys.readouterr().out)["jobs"]
+    assert [(entry["id"], entry["attempt"]) for entry in listed].count((7, 1)) == 1
+
+
 def test_here_is_never_forwarded_to_a_queue_host(parser, root, monkeypatch, capsys):
     from nvidb.sched import remote as remote_mod
     monkeypatch.setattr(remote_mod, "load_target", lambda: pytest.fail("forwarded"))

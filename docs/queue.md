@@ -779,8 +779,10 @@ nvidb queue tui --here              # the same in the TUI
 
 The QUEUE column names a queue by its host; two queues on one host also show
 the start of their id. Jobs from before manifests existed are listed from what
-their files still say, with `?` as their queue. The view is read-only: change a
-job through the queue that launched it.
+their files still say, with `?` as their queue. Jobs a node agent here holds
+and has not started are listed too, as `pending`, with what they wait for -
+which is how a node shows the queue waiting on it while the queue host is
+away. The view is read-only: change a job through the queue that launched it.
 
 ### Several queues on one node
 

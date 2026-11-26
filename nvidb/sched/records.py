@@ -24,6 +24,8 @@ from .. import config as nvidb_config
 from .model import Job
 
 DEFAULT_JOB_ROOT = ".nvidb/jobs"
+# Where node agents keep the work handed to them, relative to $HOME.
+DEFAULT_SPOOL_ROOT = ".nvidb/spool"
 MANIFEST_NAME = "job.json"
 MANIFEST_FORMAT = 1
 
@@ -269,6 +271,16 @@ def default_root() -> str:
     return expand_root(root)
 
 
+def default_spool_root() -> str:
+    """Where node agents on this machine keep the work handed to them."""
+    try:
+        cfg = nvidb_config.load_queue_config()
+    except Exception:
+        cfg = {}
+    root = str(((cfg or {}).get("queue") or {}).get("node_spool_root") or DEFAULT_SPOOL_ROOT)
+    return expand_root(root)
+
+
 def expand_root(root: str) -> str:
     """A job root as hosts write it - relative to $HOME unless absolute."""
     root = os.path.expanduser(str(root))
@@ -293,8 +305,10 @@ def job_dirs(root: str) -> Iterator[Tuple[str, int, int]]:
                     yield inner, int(match.group(1)), int(match.group(2) or 1)
 
 
-def scan(root: str, *, full_scripts: bool = False) -> List[NodeRecord]:
-    """Every job directory under `root`, oldest first.
+def scan(root: str, *, full_scripts: bool = False,
+         spool_root: Optional[str] = None) -> List[NodeRecord]:
+    """Every job directory under `root`, oldest first - and, with
+    `spool_root`, every job a node agent here holds and has not started.
 
     One process listing serves every liveness check, so a node with
     thousands of finished jobs costs one `ps`, not thousands.
@@ -309,8 +323,103 @@ def scan(root: str, *, full_scripts: bool = False) -> List[NodeRecord]:
             run_dir, job_id, attempt, processes=processes or {},
             full_script=full_scripts, have_table=processes is not None,
         ))
+    if spool_root:
+        started = {record.run_dir for record in records if record.state != "pending"}
+        records.extend(spool_records(spool_root, started=started))
     records.sort(key=lambda record: (record.sort_epoch, record.job_id, record.attempt))
     return records
+
+
+def spool_records(spool_root: str, *, started=()) -> List[NodeRecord]:
+    """Jobs handed to a node agent on this machine that it has not started.
+
+    They have no job directory yet: what they are comes from the script the
+    queue host sent, and why they wait from what the agent last reported.
+    """
+    out = []
+    taken = set(started)
+    for spool in _spools(spool_root):
+        queue = _load_json(os.path.join(spool, "queue.json"))
+        if not isinstance(queue, dict):
+            continue
+        state = _load_json(os.path.join(spool, "state.json"))
+        state = state if isinstance(state, dict) else {}
+        reasons = dict(state.get("waiting") or {})
+        reasons.update(state.get("held") or {})
+        since = _mtime(os.path.join(spool, "queue.json")) or 0.0
+        for spec in queue.get("specs") or []:
+            if not isinstance(spec, dict):
+                continue
+            job_id, attempt = _as_int(spec.get("job_id")), _as_int(spec.get("attempt"))
+            run_dir = str(spec.get("run_dir") or "")
+            key = f"{job_id}-{attempt}"
+            if (job_id is None or attempt is None or not run_dir or run_dir in taken
+                    or os.path.exists(os.path.join(spool, "claimed", key + ".json"))
+                    or any(os.path.exists(os.path.join(run_dir, name))
+                           for name in ("pid", "exit_code", "cancelled"))):
+                continue
+            script = _read_text(os.path.join(spool, "scripts", key + ".sh"),
+                                limit=_LISTING_SCRIPT_BYTES) or ""
+            parsed = parse_run_script(script)
+            manifest = script_manifest(script)
+            record = NodeRecord(
+                run_dir=run_dir, job_id=job_id, attempt=attempt, state="pending",
+                manifest=manifest, progress=reasons.get(str(job_id)),
+                name=str(spec.get("name") or (manifest or {}).get("name") or ""),
+                command=parsed.get("command", ""),
+                workdir=(manifest or {}).get("workdir") or parsed.get("workdir"),
+                node=(manifest or {}).get("node") or parsed.get("node") or None,
+                gpu_ids=[int(index) for index in spec.get("gpu_ids") or []],
+            )
+            record.sort_epoch = since
+            out.append(record)
+    return out
+
+
+def script_manifest(script: str) -> Optional[Dict[str, Any]]:
+    """The manifest a run script writes as its job starts, or None."""
+    for line in script.splitlines():
+        if not line.startswith("printf ") or f"{MANIFEST_NAME}.tmp" not in line:
+            continue
+        try:
+            words = shlex.split(line.split(" > ", 1)[0])
+            if len(words) == 3:
+                return json.loads(words[2])
+            if len(words) == 5:  # its cards are chosen on the node as it starts
+                return json.loads(words[2] + '"gpu_ids":[]' + words[4])
+        except ValueError:
+            return None
+    return None
+
+
+def _spools(spool_root: str) -> List[str]:
+    """Every agent spool under a spool root: one per node, flat or inside a
+    queue's own directory."""
+    out = []
+    for directory in _subdirectories(spool_root):
+        if os.path.isfile(os.path.join(directory, "queue.json")):
+            out.append(directory)
+        elif _QUEUE_DIR.match(os.path.basename(directory)):
+            out.extend(inner for inner in _subdirectories(directory)
+                       if os.path.isfile(os.path.join(inner, "queue.json")))
+    return out
+
+
+def _as_int(value: Any) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _load_json(path: str) -> Any:
+    raw = _read_text(path)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except ValueError:
+        return None
 
 
 def read_record(

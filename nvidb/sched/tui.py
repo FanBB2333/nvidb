@@ -696,18 +696,20 @@ class _Worker(threading.Thread):
 HERE_RECENT_LIMIT = 300
 
 
-def here_snapshot(root: str, *, recent_limit: int = HERE_RECENT_LIMIT):
+def here_snapshot(root: str, *, recent_limit: int = HERE_RECENT_LIMIT,
+                  spool_root: Optional[str] = None):
     """A TUI snapshot of this machine's own job directories.
 
     Returns `(snapshot, run_dirs, hidden)`: the snapshot has the shape the TUI
     renders, with no nodes, lanes or alerts - those belong to queues -
     `run_dirs` maps each shown job id to its directory for reading logs, and
     `hidden` counts jobs left out because another queue's newer job here has
-    the same id. The TUI tells jobs apart by id alone.
+    the same id. The TUI tells jobs apart by id alone. With `spool_root`,
+    jobs a node agent here holds and has not started are shown as queued.
     """
     newest: Dict[int, Any] = {}
     hidden = 0
-    for record in records_mod.scan(root):  # oldest first, so newest wins
+    for record in records_mod.scan(root, spool_root=spool_root):  # oldest first, so newest wins
         previous = newest.get(record.job_id)
         if previous is not None and previous.queue_id != record.queue_id:
             hidden += 1
@@ -750,9 +752,10 @@ class _HereWorker(_Worker):
     contacted, so this works on a node with no queue of its own.
     """
 
-    def __init__(self, root: str, refresh: float = 3.0):
+    def __init__(self, root: str, refresh: float = 3.0, spool_root: Optional[str] = None):
         super().__init__(db_path=None, refresh=refresh)
         self.root = root
+        self.spool_root = spool_root
         self.auto_tick = False
         self._run_dirs: Dict[int, str] = {}
         self._intro = f"node view: jobs that ran on this machine, from {root} (read-only)"
@@ -782,7 +785,7 @@ class _HereWorker(_Worker):
     def _refresh(self) -> None:
         self._set_busy(True)
         try:
-            snapshot, run_dirs, hidden = here_snapshot(self.root)
+            snapshot, run_dirs, hidden = here_snapshot(self.root, spool_root=self.spool_root)
             self._run_dirs = run_dirs
             log_text, log_job = self._fetch_log(None)
             with self.state_lock:
@@ -824,10 +827,11 @@ class QueueTUI:
         mouse_enabled: bool = True,
         theme: str = "classic",
         here_root: Optional[str] = None,
+        here_spool: Optional[str] = None,
     ):
         self.term = Terminal()
         self.worker = (
-            _HereWorker(here_root, refresh=refresh)
+            _HereWorker(here_root, refresh=refresh, spool_root=here_spool)
             if here_root is not None
             else _Worker(db_path=db_path, refresh=refresh)
         )
@@ -3794,7 +3798,8 @@ class QueueTUI:
         return 0
 
 
-def run_tui(db_path=None, refresh: float = 3.0, *, here_root: Optional[str] = None) -> int:
+def run_tui(db_path=None, refresh: float = 3.0, *, here_root: Optional[str] = None,
+            here_spool: Optional[str] = None) -> int:
     from .cli import quiet_transport_logging
 
     # Log records written straight to the terminal would scribble over the UI.
@@ -3806,4 +3811,5 @@ def run_tui(db_path=None, refresh: float = 3.0, *, here_root: Optional[str] = No
         mouse_enabled=view_settings["mouse"],
         theme=view_settings["theme"],
         here_root=here_root,
+        here_spool=here_spool,
     ).run()

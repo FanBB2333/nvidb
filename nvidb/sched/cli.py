@@ -1406,6 +1406,12 @@ def _here_root(args) -> str:
     return records_mod.expand_root(args.root) if args.root else records_mod.default_root()
 
 
+def _here_spool_root(args) -> Optional[str]:
+    """This machine's agent spools, beside the default job root: what the
+    node holds and has not started yet. Left out for another --root."""
+    return None if args.root else records_mod.default_spool_root()
+
+
 def _here_dict(record: records_mod.NodeRecord, labels=None) -> Dict[str, Any]:
     payload = record.to_dict()
     payload["queue_label"] = (labels or {}).get(record.queue_id, record.queue_label)
@@ -1417,7 +1423,7 @@ def _list_here(args) -> int:
         return _error("--held is a queue's decision; a node's own records cannot show it",
                       as_json=args.json)
     root = _here_root(args)
-    rows = records_mod.scan(root)
+    rows = records_mod.scan(root, spool_root=_here_spool_root(args))
     if args.queue:
         rows = [record for record in rows if record.matches_queue(args.queue)]
     states = {"pending", "running"} if args.active else set(args.state or [])
@@ -1449,6 +1455,13 @@ def _pick_here(args):
         for run_dir, job_id, attempt in records_mod.job_dirs(root)
         if job_id == args.id and (args.attempt is None or attempt == args.attempt)
     ]
+    spool_root = _here_spool_root(args)
+    if spool_root:
+        started = {record.run_dir for record in found}
+        found += [
+            record for record in records_mod.spool_records(spool_root, started=started)
+            if record.job_id == args.id and (args.attempt is None or record.attempt == args.attempt)
+        ]
     if args.queue:
         found = [record for record in found if record.matches_queue(args.queue)]
     if not found:
@@ -1844,7 +1857,8 @@ def cmd_tui(args) -> int:
     from .tui import run_tui
 
     if args.here:
-        return run_tui(refresh=args.refresh, here_root=_here_root(args))
+        return run_tui(refresh=args.refresh, here_root=_here_root(args),
+                       here_spool=_here_spool_root(args))
     return run_tui(db_path=args.db_path, refresh=args.refresh)
 
 
