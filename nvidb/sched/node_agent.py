@@ -36,6 +36,15 @@ from .runner_agent import lane_slug, runner_marker, spool_path_expr
 
 # --- the node-side program -------------------------------------------------
 
+# What an agent holds, as one digest the agent and the sync program compute
+# alike: an agent that exited because none of it could start is not started
+# again for the same work.
+WORK_DIGEST = r'''
+def work_digest(specs, deps, config):
+    text = json.dumps([specs, deps, config], sort_keys=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+'''
+
 AGENT_SCRIPT = r'''
 """nvidb node agent - starts one queue's synced work on this node."""
 import errno
@@ -49,6 +58,7 @@ import sys
 import time
 #@LEDGER_CORE@
 #@ADMISSION_CORE@
+#@WORK_DIGEST@
 
 SPOOL = os.path.abspath(sys.argv[1])
 VERSION = sys.argv[2] if len(sys.argv) > 2 else ""
@@ -65,6 +75,8 @@ STOPFILE = os.path.join(SPOOL, "stop")
 RESTARTFILE = os.path.join(SPOOL, "restart")
 SPOOL_LOCK = os.path.join(SPOOL, "spool.lock")
 AGENT_LOCK = os.path.join(SPOOL, "agent.lock")
+# Left by an agent that exited with nothing it could start: what it held then.
+IDLEFILE = os.path.join(SPOOL, "idle")
 
 EXIT_DONE = 0
 EXIT_ALREADY = 3     # another agent holds this spool
@@ -928,10 +940,11 @@ class Agent(object):
         except (IOError, OSError):
             return EXIT_ALREADY
         write_atomic(PIDFILE, "%d\n" % os.getpid())
-        try:
-            os.unlink(RESTARTFILE)
-        except OSError:
-            pass
+        for path in (RESTARTFILE, IDLEFILE):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
         self.recover()
         log("node agent up (version %s, pid %d)" % (VERSION, os.getpid()))
         startup = read_json(CONFIG, {})
@@ -974,7 +987,14 @@ class Agent(object):
                 if leaving:
                     # Still under the spool lock: a sync that lands before
                     # this has its work seen above, and one that lands after
-                    # finds no agent and starts one.
+                    # finds no agent and starts one - unless it brings
+                    # nothing new, which this agent could not start either.
+                    if not self.stopping:
+                        try:
+                            write_atomic(IDLEFILE, work_digest(
+                                queue.get("specs") or [], queue.get("deps") or {}, config))
+                        except (IOError, OSError):
+                            pass
                     self.remove_watchdog(config)
                     self.leave()
             if leaving:
@@ -1006,6 +1026,7 @@ if __name__ == "__main__":
 
 AGENT_SCRIPT = AGENT_SCRIPT.replace("#@LEDGER_CORE@\n", LEDGER_CORE, 1)
 AGENT_SCRIPT = AGENT_SCRIPT.replace("#@ADMISSION_CORE@\n", ADMISSION_CORE, 1)
+AGENT_SCRIPT = AGENT_SCRIPT.replace("#@WORK_DIGEST@\n", WORK_DIGEST, 1)
 
 # Runs the agent, restarting it after a crash or an upgrade, until it exits
 # cleanly: with nothing left to start, no process of nvidb stays behind.
@@ -1125,6 +1146,7 @@ def _write_file(path_expr: str, text: str, executable: bool = False) -> str:
 _SYNC_PROGRAM = r'''
 import errno, fcntl, hashlib, json, os, signal, subprocess, sys, time
 d = sys.argv[1]
+#@WORK_DIGEST@
 payload = json.load(sys.stdin)
 queue_id = payload["queue_id"]
 FENCE = payload["fence"]
@@ -1252,6 +1274,19 @@ for legacy in payload.get("legacy") or []:
 def apply(claimed):
     """Write the queue the controller sent, under the spool lock."""
     specs = []
+    # Only something new can get an agent that left idle anywhere.
+    idle = os.path.join(d, "idle")
+    if os.path.exists(idle):
+        try:
+            with open(idle, "rb") as handle:
+                left_with = handle.read().decode("utf-8").strip()
+        except (IOError, OSError, ValueError):
+            left_with = None
+        kept = [spec for spec in payload["specs"]
+                if "%d-%d" % (int(spec["job_id"]), int(spec["attempt"])) not in claimed
+                and not taken(spec.get("run_dir"))]
+        if left_with != work_digest(kept, payload["deps"], payload["config"]):
+            os.unlink(idle)
     for spec in payload["specs"]:
         key = "%d-%d" % (int(spec["job_id"]), int(spec["attempt"]))
         if key in claimed or taken(spec.get("run_dir")):
@@ -1312,8 +1347,11 @@ with open(os.path.join(d, "spool.lock"), "a") as lock:
         report["taken"] = list(refused)
     else:
         apply(claimed)
+    # The agent left with nothing it could start, and nothing since changes that.
+    report["idle"] = os.path.exists(os.path.join(d, "idle"))
 sys.stdout.write("%s %s\n" % (payload["marker"], json.dumps(report)))
 '''
+_SYNC_PROGRAM = _SYNC_PROGRAM.replace("#@WORK_DIGEST@", WORK_DIGEST.strip(), 1)
 
 
 def build_sync_command(
@@ -1362,7 +1400,8 @@ def build_sync_command(
         'printf "%s\\n" "$py" > "$d/python"',
     ]
     if want_agent:
-        lines += ['rm -f "$d/stop"', '/bin/sh "$d/ensure.sh" || true']
+        # Not when the agent left idle and this sync brought it nothing new.
+        lines += ['rm -f "$d/stop"', '[ -f "$d/idle" ] || /bin/sh "$d/ensure.sh" || true']
     lines += [
         # Whether an agent runs right now. One just started may not have
         # written its pid yet; the next sync sees it.

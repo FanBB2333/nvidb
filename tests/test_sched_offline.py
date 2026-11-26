@@ -514,6 +514,25 @@ def test_a_reorder_refused_on_the_node_changes_nothing_there(scheduler, cluster,
     assert [(spec["job_id"], spec["seq"]) for spec in _agent(cluster).specs] == before
 
 
+def test_an_agent_resting_on_purpose_is_shown_idle_not_down(scheduler, cluster, held_lane,
+                                                             monkeypatch):
+    from nvidb.sched import cli as sched_cli
+    runner = _agent(cluster)
+    real_sync = runner.sync
+
+    def resting(*args, **kwargs):
+        report, state, _pid = real_sync(*args, **kwargs)
+        return dict(report, idle=True), state, None  # gone, with nothing new to try
+
+    monkeypatch.setattr(runner, "sync", resting)
+    scheduler.tick(force=True)
+    lane = dbm.get_lane(scheduler.conn, "A:0")
+    assert lane.runner_up() and lane.runner_state["idle"] is True
+    table = sched_cli._render_lanes([scheduler.lane_view(lane)])
+    assert table.splitlines()[1].split()[2] == "idle"
+    assert "node agent idle" in sched_cli._render_runner_status(lane)
+
+
 def test_a_drained_node_is_handed_nothing_new(scheduler, cluster):
     scheduler.set_node_enabled("A", False)
     job = scheduler.submit("waits", node="A", gpus=0)

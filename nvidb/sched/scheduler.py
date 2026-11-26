@@ -3491,9 +3491,12 @@ class Scheduler:
                 summary["errors"].append({"node": node.name, "error": f"node sync: {error}"})
             raise
         self._renew_if_ticking(in_tick)
+        # Not running, but on purpose: it left with nothing it could start,
+        # and this sync brought nothing that would change that.
+        idle = bool(report.get("idle")) and not agent_pid
         if report.get("refused"):
             # Nothing changed there, so nothing here changes either.
-            self._record_agent_state(node, state if agent_pid else None)
+            self._record_agent_state(node, state if agent_pid or idle else None, idle=idle)
             if state:
                 self._adopt_agent_state(node, state, summary if summary is not None else {})
             return dict(report, digests={})
@@ -3522,7 +3525,7 @@ class Scheduler:
                     updates["run_dir"] = None
                 dbm.update_job(self.conn, job.id, **updates)
 
-        self._record_agent_state(node, state if agent_pid else None)
+        self._record_agent_state(node, state if agent_pid or idle else None, idle=idle)
         if (summary is not None and state and agent_pid and self._watchdog_mode() == "cron"
                 and state.get("watchdog") == "absent"):
             summary["errors"].append({
@@ -3583,8 +3586,10 @@ class Scheduler:
         if in_tick:
             self._renew_tick_lease()
 
-    def _record_agent_state(self, node: Node, state: Optional[dict]) -> None:
-        """Show each lane what the node's agent says about it."""
+    def _record_agent_state(self, node: Node, state: Optional[dict], *,
+                            idle: bool = False) -> None:
+        """Show each lane what the node's agent says about it - last said,
+        for an agent that is `idle`: gone until there is new work for it."""
         for lane in dbm.get_lanes(self.conn, node.name):
             if not state or not lane.runner:
                 if lane.runner_state is not None:
@@ -3597,6 +3602,7 @@ class Scheduler:
             view = {
                 "lane": lane.name,
                 "agent": True,
+                "idle": idle,
                 "version": state.get("version"),
                 "pid": state.get("pid"),
                 "at": state.get("at"),

@@ -629,7 +629,11 @@ ones it has started (`claimed/`), its `state.json` and `agent.log`. A job the
 agent has claimed is never handed over or started again, by it or by anyone:
 its run directory carries a `launch.claimed` marker before the job's script is
 written. The agent exits once it has nothing it could start for
-`lane_idle_exit` seconds, and the next sync that hands it work starts it again.
+`lane_idle_exit` seconds. The next sync starts it again only if it brings
+something new - a job, a release, a dependency that ended, a change of
+settings - since an agent holding only held jobs would otherwise be started on
+every scheduler pass just to find nothing again; until then `queue lanes`
+shows its lanes' runner as `idle`.
 
 Nothing it needs is root's. The agent runs in a session of its own under a
 small shell supervisor that restarts it if it dies, and every job runs in a

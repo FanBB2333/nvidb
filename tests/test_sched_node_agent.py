@@ -118,6 +118,16 @@ class Node:
         self.config["watchdog"] = "auto"
         return table
 
+    def agent_running(self):
+        pid = (self.spool / "agent.pid").read_text().strip() if (self.spool / "agent.pid").exists() else ""
+        if not pid.isdigit():
+            return False
+        try:
+            os.kill(int(pid), 0)
+        except OSError:
+            return False
+        return True
+
     def kill_agent(self):
         """Kill this spool's supervisor and agent, as a logout sweep would,
         leaving the jobs - each in a session of its own - alone."""
@@ -244,7 +254,7 @@ def test_scripts_travel_once_and_a_missing_one_is_asked_for(node):
     # The node already holds the script: the spec alone is enough.
     second = node.sync([item], config=paused, want_agent=False, send_scripts=False)
     assert second.report == {"claimed": [], "kept": ["1-1"], "missing": [], "migrated": [],
-                             "taken": []}
+                             "taken": [], "idle": False}
     # A changed command means a changed digest, and that script is not there yet.
     changed = node.spec(1, "echo changed")
     third = node.sync([changed], config=paused, want_agent=False, send_scripts=False)
@@ -501,6 +511,23 @@ def test_a_command_with_carriage_returns_runs(node):
     node.sync([node.spec(1, "echo pasted\r # from windows\r")])
     wait_for(lambda: node.exit_code(1) == 0, message="the job to run")
     assert "waits for its script" not in json.dumps(node.state().get("waiting", {}))
+
+
+def test_an_agent_that_left_idle_is_started_again_only_for_something_new(node):
+    """A held job is all it has: the queue host's every pass must not start
+    an agent just to find that again."""
+    held = node.spec(1, "echo one", held="dependency 9 ended as failed")
+    node.sync([held])
+    wait_for(lambda: "exiting" in node.log(), message="the agent to exit when idle")
+    wait_for(lambda: not node.agent_running(), message="the agent to be gone")
+    ups = node.log().count("node agent up")
+    again = node.sync([node.spec(1, "echo one", held="dependency 9 ended as failed")])
+    assert again.report["idle"] is True
+    time.sleep(0.5)
+    assert node.log().count("node agent up") == ups and not node.agent_running()
+    released = node.sync([node.spec(1, "echo one")])
+    assert released.report["idle"] is False
+    wait_for(lambda: node.exit_code(1) == 0, message="the released job to run")
 
 
 # --- staying alive, and handing over -------------------------------------------------

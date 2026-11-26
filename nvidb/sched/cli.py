@@ -835,7 +835,7 @@ def _render_lanes(lanes: Sequence[Dict[str, Any]]) -> str:
         if not lane["runner"]:
             runner = "off"
         elif lane["runner_up"]:
-            runner = "up"
+            runner = "idle" if (lane.get("runner_state") or {}).get("idle") else "up"
         elif (running or queued) and lane["node_state"] == "up":
             # Only worth calling out where a runner could be up: on a node that
             # is down it is the node that needs attention, and the BLOCKED
@@ -1087,9 +1087,14 @@ def _render_runner_status(lane: Lane) -> str:
     state = lane.runner_state
     current = ", ".join(str(item.get("job_id")) for item in state.get("current") or [])
     staged = ", ".join(str(i) for i in state.get("queued") or [])
+    if state.get("idle"):
+        head = (f"lane {lane.name}: node agent idle - nothing it holds can start until the "
+                f"queue host sends something new (checked {_age(lane.runner_seen_at)})")
+    else:
+        head = (f"lane {lane.name}: node agent up (pid {state.get('pid', '?')}, "
+                f"seen {_age(lane.runner_seen_at)})")
     lines = [
-        f"lane {lane.name}: node agent up (pid {state.get('pid', '?')}, "
-        f"seen {_age(lane.runner_seen_at)})",
+        head,
         f"  running  {current or '-'}",
         f"  on node  {staged or '-'}",
     ]
