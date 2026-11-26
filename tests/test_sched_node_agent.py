@@ -330,6 +330,7 @@ def test_a_held_head_blocks_its_lane(node):
     wait_for(lambda: node.state().get("held", {}).get("1") == "dependency 9 ended as failed")
     time.sleep(0.3)
     assert not node.run_dir(2).exists()
+    assert node.log().count("job 1 held: dependency 9 ended as failed") == 1
 
 
 # --- staying alive, and handing over -------------------------------------------------
@@ -339,6 +340,7 @@ def test_a_killed_agent_is_restarted_and_adopts_the_running_job(node, tmp_path):
     node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done"),
                node.spec(2, "echo after")])
     wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    assert node.state()["queued"] == [2]  # what it holds and has not started
     first = node.state()["pid"]
     os.kill(first, signal.SIGKILL)
     wait_for(lambda: node.state().get("pid") not in (None, first), timeout=30,

@@ -580,6 +580,10 @@ class Agent(object):
                          if status[spec_key(spec)][0] == "held")
         self.waiting = dict((str(spec.get("job_id")), status[spec_key(spec)][1]) for spec in specs
                             if status[spec_key(spec)][0] == "waiting")
+        for spec in specs:
+            if status[spec_key(spec)][0] == "held":
+                self.say("held-%s" % spec_key(spec), "job %s held: %s"
+                         % (spec.get("job_id"), status[spec_key(spec)][1]))
         by_id = dict((spec.get("job_id"), spec) for spec in specs)
 
         lanes = {}
@@ -609,6 +613,8 @@ class Agent(object):
                     break
                 if outcome == "started":
                     busy += 1
+        running = set(job.job_id for job in self.current)
+        self.queued = [job_id for job_id in self.queued if job_id not in running]
 
     def lane_limit(self, config, settings):
         if config.get("gpu_mode") == "exclusive":
