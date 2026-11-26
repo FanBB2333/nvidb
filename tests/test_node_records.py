@@ -321,6 +321,20 @@ def test_the_manifest_line_survives_bash_with_awkward_text(tmp_path):
         assert json.load(handle) == manifest
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
+@pytest.mark.parametrize("assigned, expected", [("0,3", [0, 3]), ("2;rm -rf x", [2]), ("", [])])
+def test_cards_chosen_on_the_node_reach_the_job_and_its_manifest(tmp_path, assigned, expected):
+    manifest = _manifest(name="dynamic", notes='"gpu_ids":[9] in a note')
+    script = build_run_script(job_id=8, job_name="t", command='echo "$CUDA_VISIBLE_DEVICES"',
+                              run_dir=str(tmp_path / "8"), workdir=None, manifest=manifest,
+                              assigned_gpus=True)
+    run = subprocess.run(["bash", "-c", script], check=True, timeout=30, capture_output=True,
+                         text=True, env=dict(os.environ, NVIDB_ASSIGNED_GPUS=assigned))
+    with open(tmp_path / "8" / "job.json") as handle:
+        assert json.load(handle) == dict(manifest, gpu_ids=expected)
+    assert run.stdout.strip() == ",".join(str(index) for index in expected)
+
+
 # --- the TUI --------------------------------------------------------------------
 
 def test_the_tui_node_view_shows_the_newest_job_per_id(root, monkeypatch):

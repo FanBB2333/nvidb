@@ -17,6 +17,20 @@ def isolated_nvidb_config(tmp_path, monkeypatch):
     monkeypatch.setenv(remote_mod.NO_REMOTE_ENV, "1")
 
 
+@pytest.fixture
+def queue_host_places(monkeypatch):
+    """Have the queue host place and launch every job outside a lane.
+
+    A job bound to one node is handed to that node's agent; the queue host's
+    own launch remains the path of a job that may run on any of several
+    nodes. Tests of that launch use a single node for brevity, so they
+    switch the binding off rather than grow a second node.
+    """
+    from nvidb.sched.scheduler import Scheduler
+
+    monkeypatch.setattr(Scheduler, "_bound_node", lambda self, job: None)
+
+
 @pytest.fixture(autouse=True, scope="session")
 def colour_decided_per_call():
     """Make termcolor decide afresh, on every call, whether it may colour.

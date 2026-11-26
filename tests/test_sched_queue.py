@@ -1119,6 +1119,7 @@ def test_repeated_launch_rejection_creates_one_alert(scheduler, cluster):
     assert len(alerts) == 1
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_a_pinned_launch_rejection_stays_pending(scheduler, cluster):
     scheduler.tick(force=True)
     cluster["small-node"].launch_error = "disk full"

@@ -56,11 +56,9 @@ def test_a_job_after_a_cpu_job_on_its_node_needs_no_scheduler_pass(scheduler, cl
     y = scheduler.submit("Y", lane="A:0", vram="24G", depends_on=[c])
     z = scheduler.submit("Z", lane="A:0", vram="1G")
     scheduler.tick(force=True)
+    # C and Y go to A together, so A knows from the start where to find C.
     assert _state(scheduler, c) == "running"
     assert dbm.get_job(scheduler.conn, y).synced_node == "A"
-    # C was placed by this queue after the node was synced; the next pass
-    # tells the agent where to find it, and from then on it needs no one.
-    scheduler.tick(force=True)
     deps = _agent(cluster).deps
     assert deps[str(c)] == {"local": True, "run_dir": dbm.get_job(scheduler.conn, c).run_dir,
                             "owner": deps[str(c)]["owner"], "may_retry": False}
@@ -359,3 +357,99 @@ def test_a_cancel_while_unreachable_never_starts_the_job(scheduler, cluster, hel
     _agent(cluster).poll()
     assert second not in cluster["A"].jobs
     assert cluster["A"].jobs[third]["alive"]
+
+
+# --- jobs bound to one node outside any lane ------------------------------------
+
+
+def test_a_job_pinned_to_a_node_is_started_by_its_agent(scheduler, cluster):
+    cpu = scheduler.submit("cpu", node="A", gpus=0)
+    pinned = scheduler.submit("pinned", node="A", gpu_ids=[0], vram="1G")
+    chosen = scheduler.submit("chosen", node="A", vram="40G")
+    summary = scheduler.tick(force=True)
+    started = {entry["id"]: entry for entry in summary["dispatched"]}
+    assert all(started[job]["runner"] for job in (cpu, pinned, chosen))
+    assert dbm.get_job(scheduler.conn, cpu).gpu_ids == []
+    assert dbm.get_job(scheduler.conn, pinned).gpu_ids == [0]
+    # Only the 72 GB card holds 40G: the agent chose it.
+    assert dbm.get_job(scheduler.conn, chosen).gpu_ids == [1]
+    assert cluster["A"].jobs[chosen]["manifest"]["gpu_ids"] == [1]
+    assert cluster["A"].jobs[chosen]["command"] == "chosen"
+
+
+def test_bound_jobs_queue_on_their_node_by_priority(scheduler, cluster):
+    cluster["A"].add_foreign_process(1, 73000)  # A:1 is full for now
+    low = scheduler.submit("low", node="A", gpu_ids=[1], vram="1G")
+    high = scheduler.submit("high", node="A", gpu_ids=[1], vram="1G", priority=5)
+    scheduler.tick(force=True)
+    assert [spec["job_id"] for spec in _agent(cluster).specs] == [high, low]
+    cluster["A"].clear_gpu(1)
+    scheduler.settings["max_jobs_per_gpu"] = 1
+    scheduler.tick(force=True)
+    assert _state(scheduler, high) == "running" and _state(scheduler, low) == "pending"
+
+
+def test_a_node_runs_no_more_cpu_jobs_than_it_may(scheduler, cluster):
+    scheduler.settings["max_cpu_jobs_per_node"] = 2
+    jobs = [scheduler.submit(f"cpu{n}", node="A", gpus=0) for n in range(3)]
+    scheduler.tick(force=True)
+    assert [_state(scheduler, job) for job in jobs] == ["running", "running", "pending"]
+    cluster["A"].finish_job(jobs[0])
+    _agent(cluster).poll()
+    assert cluster["A"].jobs[jobs[2]]["alive"]
+
+
+def test_the_free_pool_does_not_take_a_card_promised_to_a_bound_job(scheduler, cluster,
+                                                                     monkeypatch):
+    monkeypatch.setattr(_agent(cluster), "_advance", lambda lane_name=None: None)
+    bound = scheduler.submit("bound", node="A", vram="30G")
+    scheduler.tick(force=True)
+    assert dbm.get_job(scheduler.conn, bound).synced_node == "A"
+    # A:1 is where the agent will put `bound`; what is left there is too
+    # small for this one, and no other card holds it.
+    free = scheduler.submit("free", vram="60G")
+    scheduler.tick(force=True)
+    assert _state(scheduler, free) == "pending"
+
+
+def test_a_job_whose_node_chose_its_cards_records_them_even_if_it_ran_unseen(
+        scheduler, cluster, monkeypatch):
+    agent = _agent(cluster)
+    first = scheduler.submit("first", node="A", gpu_ids=[0], vram="1G")
+    later = scheduler.submit("later", node="A", vram="40G", depends_on=[first])
+    scheduler.tick(force=True)
+    cluster["A"].finish_job(first)
+    agent.poll()  # starts `later` on the card it chooses
+    cluster["A"].finish_job(later)
+    monkeypatch.setattr(agent, "_state", lambda: dict(
+        pid=99000, version="fake", current=[], queued=[], held={}, waiting={}, finished=[]))
+    scheduler.tick(force=True)  # sees it only through its run directory
+    job = dbm.get_job(scheduler.conn, later)
+    assert job.state == "completed" and job.gpu_ids == [1]
+
+
+def test_a_pool_on_one_node_is_that_nodes_to_start(tmp_path, cluster):
+    cfg = cluster.config()
+    cfg["queue"] = {"pools": {"big": [{"node": "A", "gpus": [1]}]}}
+    conn = dbm.open_db(tmp_path / "pool.db")
+    sched = make_scheduler(conn, cluster, cfg=cfg, gpu_mode="shared")
+    try:
+        sched.tick(force=True)
+        job = sched.submit("pooled", pool="big", vram="1G")
+        summary = sched.tick(force=True)
+        assert [(entry["id"], entry.get("runner")) for entry in summary["dispatched"]] == [
+            (job, True)]
+        assert dbm.get_job(sched.conn, job).gpu_ids == [1]  # the pool's card, not A:0
+    finally:
+        sched.close()
+        conn.close()
+
+
+def test_a_drained_node_is_handed_nothing_new(scheduler, cluster):
+    scheduler.set_node_enabled("A", False)
+    job = scheduler.submit("waits", node="A", gpus=0)
+    scheduler.tick(force=True)
+    assert dbm.get_job(scheduler.conn, job).synced_node is None
+    scheduler.set_node_enabled("A", True)
+    scheduler.tick(force=True)
+    assert _state(scheduler, job) == "running"

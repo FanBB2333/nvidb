@@ -70,11 +70,15 @@ not a hard memory limit: underestimating a later peak can still cause OOM.
 CPU-only jobs (`--gpus 0`) reserve nothing, so they are bounded by a
 count instead: `max_cpu_jobs_per_node`, four by default.
 
-Each node with lanes has one **node agent**, a resident process per queue
-that starts the lanes' jobs there. Every pending job of a lane whose runner is
-on is handed to its node's agent on the first scheduler pass after it is
-queued, in lane order and with what it waits for, so the lane keeps going to
-its end with the queue host asleep. The agent starts a lane's head once its
+Each node has one **node agent**, a resident process per queue that starts
+the work whose node is already decided: every pending job of a lane whose
+runner is on, and every job outside a lane that can only run on that node -
+pinned with `--node` (with or without `--gpu-ids`, CPU-only or not), in a pool
+whose members are all on one node, or in a queue with a single node. Each is
+handed to its node's agent on the first scheduler pass after it is queued, in
+order and with what it waits for, so the work keeps going with the queue host
+asleep. A job that may run on any of several nodes is still placed by the
+queue host. The agent starts a lane's head once its
 dependencies are met and its cards have room, judged on the node from the
 driver and the [ledger](#several-queues-on-one-node); a card that is full
 right now does not keep a job from being handed over. A dependency on a job
@@ -83,6 +87,16 @@ on another node waits for a scheduler pass to report how it ended. A
 dependency that ended badly holds the job, and the lane behind it, on the node
 as it would on the queue host.
 
+Outside lanes the agent starts jobs by priority, then by age, and nothing
+waits behind one that cannot start yet. A job that names no cards gets them
+from the agent as it starts, among the node's queue GPUs (and its pool's, if
+it has one), ranked by `placement` as the queue host would: the job sees them
+as `CUDA_VISIBLE_DEVICES` (they arrive in `NVIDB_ASSIGNED_GPUS`), and its
+`job.json` records them. CPU-only jobs are held to `max_cpu_jobs_per_node`,
+counting the ones the queue host started there itself. A drained node is
+handed nothing new; what it already holds stays there, and its agent starts
+none of it until the node is resumed.
+
 Jobs handed to an agent reserve capacity before they start, so the ordinary
 queue cannot reuse that capacity. An exclusive lane may hold its next job while
 retaining ownership of its cards; the agent runs that sequence one job at a
@@ -90,7 +104,9 @@ time. In shared mode a lane that may run `C` jobs at once holds at most `C`
 slots on its cards and the largest `C` reservations among its running jobs and
 the next ones in line, however many are queued: a serial lane of 50 GB jobs on
 a 72 GB card holds one slot and 50 GB. A held job, and everything behind it in
-its lane, holds nothing until someone releases it.
+its lane, holds nothing until someone releases it; a job outside a lane holds
+capacity once its dependencies are met, on the cards it names or, if it names
+none, on the ones it would be placed on.
 The agent pauses new GPU starts when memory probing fails.
 
 Job attribution defaults to the submitting computer's global Git `user.name`

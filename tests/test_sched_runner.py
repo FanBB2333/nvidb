@@ -550,14 +550,14 @@ def test_cancel_wins_before_a_stale_lane_snapshot_is_reserved(
 ):
     cancelled = scheduler.submit("cancel", lane="box:0", vram="1G")
     kept = scheduler.submit("keep", lane="box:0", vram="1G")
-    run_dir = scheduler._lane_run_dir
+    run_dir = scheduler._node_run_dir
 
-    def cancel_before_reservation(lane, job, attempt):
+    def cancel_before_reservation(node, job, attempt):
         if job.id == cancelled:
             assert cancel_client.cancel(cancelled) is True
-        return run_dir(lane, job, attempt)
+        return run_dir(node, job, attempt)
 
-    monkeypatch.setattr(scheduler, "_lane_run_dir", cancel_before_reservation)
+    monkeypatch.setattr(scheduler, "_node_run_dir", cancel_before_reservation)
     summary = scheduler.tick(force=True)
     assert summary["errors"] == []
     assert dbm.get_job(scheduler.conn, cancelled).state == "cancelled"

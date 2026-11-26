@@ -252,21 +252,21 @@ def test_edit_winning_before_reservation_never_publishes_the_stale_head(
     upstream = scheduler.submit("upstream", gpus=0)
     head = scheduler.submit("old", lane="box:0", vram="1G")
     tail = scheduler.submit("tail", lane="box:0", vram="1G")
-    resolve = scheduler._lane_run_dir
+    resolve = scheduler._node_run_dir
     changes = {"command": "new", "vram": "2G", "add": [upstream], "add_any": [upstream]}
 
-    def edit_before_reservation(lane, job, attempt):
+    def edit_before_reservation(node, job, attempt):
         if job.id == head:
             editor.edit_job(head, **{change: changes[change]})
-        return resolve(lane, job, attempt)
+        return resolve(node, job, attempt)
 
-    monkeypatch.setattr(scheduler, "_lane_run_dir", edit_before_reservation)
+    monkeypatch.setattr(scheduler, "_node_run_dir", edit_before_reservation)
     assert scheduler.tick(force=True)["errors"] == []
     for job_id in (head, tail):
         assert db.get_job(scheduler.conn, job_id).run_dir is None
         assert job_id not in cluster["box"].jobs
 
-    monkeypatch.setattr(scheduler, "_lane_run_dir", resolve)
+    monkeypatch.setattr(scheduler, "_node_run_dir", resolve)
     if change in ("add", "add_any"):
         scheduler.tick(force=True)
         assert head not in cluster["box"].jobs

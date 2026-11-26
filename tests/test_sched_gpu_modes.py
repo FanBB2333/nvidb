@@ -76,10 +76,15 @@ def test_shared_lane_and_pool_use_one_budget(queue, runner):
     fits = sched.submit("fits", gpus=2, vram="8G")
     no_slot = sched.submit("no-slot", gpus=2, vram="1G")
     sched.tick(force=True)
-    assert [db.get_job(sched.conn, i).state for i in (lane, too_big, fits, no_slot)] == [
-        "running", "pending", "running", "pending"]
+    # Lanes are placed before the pool. With its runner off, a lane is placed
+    # by the queue host, after the node's agent has started the pool jobs it
+    # holds: the order then flips, and the budget is still one.
+    expected = (["running", "pending", "running", "pending"] if runner
+                else ["pending", "running", "running", "pending"])
+    assert [db.get_job(sched.conn, i).state for i in (lane, too_big, fits, no_slot)] == expected
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_staged_runner_work_blocks_pool_and_overlapping_lane(queue, monkeypatch):
     sched, cluster = queue
     sched.settings.update(gpu_mode="shared", max_jobs_per_gpu=1)
@@ -108,6 +113,7 @@ def test_staged_runner_work_blocks_pool_and_overlapping_lane(queue, monkeypatch)
     assert db.get_job(sched.conn, pool).state == "running"
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_runner_prefetch_reserves_memory_not_yet_allocated(queue, monkeypatch):
     sched, cluster = queue
     sched.settings.update(gpu_mode="shared", lane_lookahead=4)

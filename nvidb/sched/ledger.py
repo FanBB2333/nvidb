@@ -265,7 +265,47 @@ def unallocated_mb(entries, index, usage, groups):
     return pending
 
 
-def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jobs):
+def card_room(index, cards, usage, groups, held):
+    """MiB card `index` can still give, after what `held` (the reservations
+    on it) promised and does not use yet."""
+    card = cards[index]
+    attributed = sum(mb for (card_index, _pid), mb in usage.items() if card_index == index)
+    if card["used"] > 0 and attributed == 0 and held:
+        # The driver names no memory per process (WSL), so how much of a
+        # reservation is already in use cannot be told: charge it whole.
+        reserved = sum(int(entry.get("vram_mb") or 0) for entry in held)
+        return card["total"] - max(card["used"], reserved)
+    return card["free"] - unallocated_mb(held, index, usage, groups)
+
+
+def choose_cards(candidates, count, needed, headroom, mode, entries, queue_id, max_jobs,
+                 spread=True):
+    """(the `count` cards of `candidates` to give a job asking `needed` MiB
+    on each, None) - or (None, why none can be given now).
+
+    Spread hands out the cards with the most room, pack the ones with the
+    least that still fit, as the queue host would have placed the job.
+    """
+    snapshot = gpu_snapshot() if (mode or needed) else None
+    groups = process_group_table() if snapshot and snapshot[1] else {}
+    fitting, problems = [], []
+    for index in candidates:
+        problem = admission_problem([index], needed, headroom, mode, entries, queue_id,
+                                    max_jobs, snapshot=snapshot or False)
+        if problem is not None:
+            problems.append(problem)
+            continue
+        held = [entry for entry in entries if index in (entry.get("gpu_ids") or [])]
+        room = card_room(index, snapshot[0], snapshot[1], groups, held) if snapshot else 0
+        fitting.append((-room if spread else room, index))
+    if len(fitting) < count:
+        return None, "%d of the %d GPUs it may use can take it (%s)" % (
+            len(fitting), len(candidates), "; ".join(problems) or "none fit")
+    return [index for _rank, index in sorted(fitting)[:count]], None
+
+
+def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jobs,
+                      snapshot=None):
     """Why a job asking `needed` MiB on each card in `indices` cannot start
     now, or None when it can.
 
@@ -274,6 +314,7 @@ def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jo
     in exclusive mode it must be free of reservations and processes, and in
     shared mode it must hold what the job asks for after everything already
     promised there, whether or not those jobs have allocated it yet.
+    `snapshot` reuses a `gpu_snapshot()` already taken (False: it failed).
     """
     on_card = dict((index, [entry for entry in entries
                             if index in (entry.get("gpu_ids") or [])]) for index in indices)
@@ -289,8 +330,9 @@ def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jo
     if not mode and not needed:
         # A spec from a controller that sent neither: nothing to measure.
         return None
-    snapshot = gpu_snapshot()
-    if snapshot is None or any(index not in snapshot[0] for index in indices):
+    if snapshot is None:
+        snapshot = gpu_snapshot()
+    if not snapshot or any(index not in snapshot[0] for index in indices):
         # Unknown is not free. Only a spec that named no mode starts anyway,
         # as it always did.
         return "GPU memory cannot be read" if mode else None
@@ -302,16 +344,7 @@ def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jo
         return None
     groups = process_group_table() if usage else {}
     for index in indices:
-        card = cards[index]
-        held = on_card[index]
-        attributed = sum(mb for (card_index, _pid), mb in usage.items() if card_index == index)
-        if card["used"] > 0 and attributed == 0 and held:
-            # The driver names no memory per process (WSL), so how much of a
-            # reservation is already in use cannot be told: charge it whole.
-            reserved = sum(int(entry.get("vram_mb") or 0) for entry in held)
-            free = card["total"] - max(card["used"], reserved)
-        else:
-            free = card["free"] - unallocated_mb(held, index, usage, groups)
+        free = card_room(index, cards, usage, groups, on_card[index])
         if free < needed + headroom:
             return "GPU %d has %d MiB to give, the job needs %d" % (index, free, needed + headroom)
     return None

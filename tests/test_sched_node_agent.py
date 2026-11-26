@@ -43,7 +43,7 @@ class Node:
 
     def spec(self, job_id, command, *, seq=None, lane=LANE, attempt=1, depends_on=(),
              depends_any=(), max_runtime_s=None, held=None, gpus=0, gpu_ids=(), vram_mb=0,
-             gpu_mode=None, reservation=None):
+             gpu_mode=None, reservation=None, priority=0, gpu_choices=()):
         suffix = str(job_id) if attempt == 1 else f"{job_id}-attempt-{attempt}"
         run_dir = str(self.jobs / suffix)
         job = Job(id=job_id, name=f"job{job_id}", command=command, state="pending",
@@ -52,12 +52,14 @@ class Node:
                                           attempt=attempt, allocation_mode=gpu_mode)
         script = build_run_script(job_id=job_id, job_name=f"job{job_id}", command=command,
                                   run_dir=run_dir, workdir=None, gpu_ids=list(gpu_ids),
-                                  node_name="test", manifest=manifest)
+                                  node_name="test", manifest=manifest,
+                                  assigned_gpus=gpus > 0 and not gpu_ids)
         spec = {
             "job_id": job_id, "attempt": attempt, "run_dir": run_dir,
             "owner": manifest["owner"], "queue_id": QID, "lane": lane,
-            "seq": seq if seq is not None else job_id * 1000, "priority": 0,
-            "gpus": gpus, "gpu_ids": list(gpu_ids), "vram_mb": vram_mb, "gpu_mode": gpu_mode,
+            "seq": seq if seq is not None else job_id * 1000, "priority": priority,
+            "gpus": gpus, "gpu_ids": list(gpu_ids), "gpu_choices": list(gpu_choices),
+            "vram_mb": vram_mb, "gpu_mode": gpu_mode,
             "max_runtime_s": max_runtime_s, "depends_on": list(depends_on),
             "depends_any": list(depends_any), "held": held, "reservation": reservation,
             "script_sha256": node_agent.script_digest(script),
@@ -76,6 +78,19 @@ class Node:
             quiesce_timeout=15,
         )
         return self.shell(command)
+
+    def fake_driver(self, tmp_path, cards):
+        """Put an `nvidia-smi` on the agent's PATH that reports `cards`:
+        {index: (total MiB, used MiB)}, with no compute processes."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        rows = "\n".join(f"{index}, GPU-{index}, {total}, {used}, {total - used}"
+                         for index, (total, used) in sorted(cards.items()))
+        smi = bin_dir / "nvidia-smi"
+        smi.write_text("#!/bin/sh\ncase \"$*\" in *query-gpu*) cat <<'EOF'\n"
+                       + rows + "\nEOF\n;; esac\n")
+        smi.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env.get('PATH', '')}"
 
     def shell(self, command, timeout=60):
         result = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True,
@@ -345,6 +360,48 @@ def test_an_attempt_sealed_by_a_cancel_is_never_started(node, tmp_path):
     wait_for(lambda: node.exit_code(3) == 0)
     assert not (node.run_dir(2) / "run.sh").exists()
     assert "job 2 not started: it was cancelled" in node.log()
+
+
+# --- jobs outside any lane -------------------------------------------------------------
+
+@pytest.mark.parametrize("placement, card", [("spread", 1), ("pack", 0)])
+def test_the_agent_chooses_the_cards_of_a_job_that_names_none(node, tmp_path, placement, card):
+    node.fake_driver(tmp_path, {0: (24000, 4000), 1: (80000, 10000), 2: (24000, 23000)})
+    reservation = ledger_mod.build_entry(
+        queue_id=QID, queue_host="laptop", owner="o", job_id=1, attempt=1, run_dir="",
+        gpu_ids=[], vram_mb=16000, mode="shared", kind="node")
+    node.sync([node.spec(1, 'echo "$CUDA_VISIBLE_DEVICES"', lane=None, gpus=1, vram_mb=16000,
+                         gpu_mode="shared", gpu_choices=[0, 1, 2], reservation=reservation)],
+              config={"placement": placement})
+    wait_for(lambda: node.exit_code(1) == 0)
+    assert (node.run_dir(1) / "stdout.log").read_text().strip() == str(card)
+    assert json.loads((node.run_dir(1) / "job.json").read_text())["gpu_ids"] == [card]
+    wait_for(lambda: [(entry["job_id"], entry["gpu_ids"])
+                      for entry in node.state().get("finished", [])] == [(1, [card])])
+
+
+def test_no_card_that_fits_keeps_the_job_waiting(node, tmp_path):
+    node.fake_driver(tmp_path, {0: (24000, 20000)})
+    node.sync([node.spec(1, "true", lane=None, gpus=1, vram_mb=8000, gpu_mode="shared",
+                         gpu_choices=[0])])
+    wait_for(lambda: "1" in node.state().get("waiting", {}))
+    assert "0 of the 1 GPUs it may use can take it" in node.state()["waiting"]["1"]
+    assert not node.run_dir(1).exists()
+
+
+def test_cpu_jobs_wait_for_a_slot_highest_priority_first(node, tmp_path):
+    """One slot here: the queue host runs a CPU job of its own on the node."""
+    gate = tmp_path / "gate"
+    node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done", lane=None),
+               node.spec(2, "echo newer", lane=None),
+               node.spec(3, "echo urgent", lane=None, priority=5)],
+              config={"max_cpu_jobs_per_node": 2, "cpu_jobs_elsewhere": 1})
+    wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    assert "all 2 CPU slots of this node are taken" in node.state()["waiting"]["2"]
+    gate.touch()
+    wait_for(lambda: node.exit_code(2) == 0)
+    started = [line.split()[2] for line in node.log().splitlines() if " started as pid " in line]
+    assert started == ["3", "1", "2"]
 
 
 # --- staying alive, and handing over -------------------------------------------------

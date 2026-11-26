@@ -443,7 +443,7 @@ class Agent(object):
         code = job.exit_code()
         self.finished.append({
             "job_id": job.job_id, "attempt": job.attempt, "exit_code": code,
-            "finished_at": time.time(), "run_dir": job.run_dir,
+            "finished_at": time.time(), "run_dir": job.run_dir, "gpu_ids": job.gpu_ids,
             "start_failed": job.start_failed,
         })
         del self.finished[:-FINISHED_MEMORY]
@@ -624,6 +624,18 @@ class Agent(object):
                     break
                 if outcome == "started":
                     busy += 1
+        # Jobs bound to this node outside any lane, in the order the queue
+        # host would have placed them: by priority, then by age. Nothing
+        # waits behind one that cannot start yet.
+        loose = sorted((spec for spec in specs if not spec.get("lane")),
+                       key=lambda s: (-int(s.get("priority") or 0), int(s.get("job_id") or 0)))
+        for spec in [] if paused else loose:
+            if self.can_progress(spec, deps, by_id, status):
+                self.progressable = True
+            if status[spec_key(spec)][0] != "ready":
+                continue
+            if self.try_start(spec, config) == "blocked":
+                self.progressable = True
         running = set(job.job_id for job in self.current)
         self.queued = [job_id for job_id in self.queued if job_id not in running]
 
@@ -641,24 +653,34 @@ class Agent(object):
                 "script_sha256"):
             self.waiting[str(spec.get("job_id"))] = "waits for its script from the queue host"
             return "blocked"
+        gpus = int(spec.get("gpus") or 0)
         indices = [int(index) for index in spec.get("gpu_ids") or []]
-        if int(spec.get("gpus") or 0) > 0 and not indices:
-            self.waiting[str(spec.get("job_id"))] = "names no GPU this agent can choose"
+        # No cards named: this agent chooses them, among the ones it may use.
+        dynamic = gpus > 0 and not indices
+        if dynamic and not spec.get("gpu_choices"):
+            self.wait(spec, "no GPU of this node may be given to it")
             return "blocked"
         mode = spec.get("gpu_mode") or config.get("gpu_mode")
         needed = int(spec.get("vram_mb") or 0)
-        if indices and mode == "shared" and needed <= 0:
+        if gpus > 0 and mode == "shared" and needed <= 0:
             return "blocked"
+        if gpus <= 0:
+            limit = int(config.get("max_cpu_jobs_per_node") or 0)
+            busy = len([job for job in self.current if int(job.spec.get("gpus") or 0) <= 0])
+            busy += int(config.get("cpu_jobs_elsewhere") or 0)
+            if limit > 0 and busy >= limit:
+                self.wait(spec, "all %d CPU slots of this node are taken" % limit)
+                return "blocked"
         reservation = dict(spec.get("reservation") or {})
         lock = None
-        if indices:
+        if gpus > 0:
             try:
                 lock = ledger_lock()
             except Exception as error:
                 self.say("ledger", "node ledger unavailable (%s); judging by the driver alone"
                          % error)
         try:
-            if indices:
+            if gpus > 0:
                 entries = []
                 if lock is not None:
                     try:
@@ -667,9 +689,16 @@ class Agent(object):
                     except Exception as error:
                         self.wait(spec, "the node ledger cannot be read (%s)" % error)
                         return "blocked"
-                problem = admission_problem(
-                    indices, needed, int(config.get("headroom_mb") or 0), mode, entries,
-                    config.get("queue_id"), int(config.get("max_jobs_per_gpu") or 0))
+                headroom = int(config.get("headroom_mb") or 0)
+                max_jobs = int(config.get("max_jobs_per_gpu") or 0)
+                if dynamic:
+                    indices, problem = choose_cards(
+                        [int(index) for index in spec["gpu_choices"]], gpus, needed, headroom,
+                        mode, entries, config.get("queue_id"), max_jobs,
+                        spread=config.get("placement") != "pack")
+                else:
+                    problem = admission_problem(indices, needed, headroom, mode, entries,
+                                                config.get("queue_id"), max_jobs)
                 if problem is not None:
                     self.wait(spec, problem)
                     return "blocked"
@@ -688,8 +717,11 @@ class Agent(object):
             if lock is not None:
                 lock.close()
         self.said.pop("wait-%s" % spec_key(spec), None)
+        environment = self.environment()
+        if dynamic:
+            environment["NVIDB_ASSIGNED_GPUS"] = ",".join(str(index) for index in indices)
         try:
-            started = job.start(script, self.environment())
+            started = job.start(script, environment)
         except Exception as error:  # a bad spec must not stop the agent
             job.fail_start(str(error))
             self.retire(job)
@@ -712,7 +744,11 @@ class Agent(object):
         run_dir = spec.get("run_dir")
         pid = read_int(os.path.join(run_dir, "pid"))
         if pid and pid_runs(pid, run_dir):
-            job = Job(spec, os.path.join(CLAIMED, spec_key(spec) + ".json"), spec.get("gpu_ids"))
+            # The cards it actually got: chosen as it started, for a job
+            # that names none.
+            manifest = read_json(os.path.join(run_dir, "job.json")) or {}
+            job = Job(spec, os.path.join(CLAIMED, spec_key(spec) + ".json"),
+                      spec.get("gpu_ids") or manifest.get("gpu_ids"))
             job.pid, job.started_at = pid, mtime(os.path.join(run_dir, "pid")) or time.time()
             try:
                 job.save()

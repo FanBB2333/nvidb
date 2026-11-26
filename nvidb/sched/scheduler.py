@@ -2287,7 +2287,7 @@ class Scheduler:
                     dbm.update_job(self.conn, job.id, node=node.name,
                                    attempt=job.attempt + 1,
                                    remote_pid=observed.pid, remote_pgid=observed.pgid,
-                                   gpu_ids=self._lane_gpu_ids(job),
+                                   gpu_ids=observed.gpu_ids or self._lane_gpu_ids(job),
                                    synced_node=None, script_sha256=None,
                                    started_at=_epoch_to_iso(observed.started_epoch) or utcnow())
                     self._finish_timeout(dbm.get_job(self.conn, job.id), observed, summary)
@@ -2312,7 +2312,7 @@ class Scheduler:
                         job.id,
                         state=state,
                         node=node.name,
-                        gpu_ids=self._lane_gpu_ids(job),
+                        gpu_ids=observed.gpu_ids or self._lane_gpu_ids(job),
                         exit_code=exit_code,
                         started_at=started_at,
                         finished_at=finished_at,
@@ -2346,7 +2346,7 @@ class Scheduler:
                         job.id,
                         state="running",
                         node=node.name,
-                        gpu_ids=self._lane_gpu_ids(job),
+                        gpu_ids=observed.gpu_ids or self._lane_gpu_ids(job),
                         remote_pid=observed.pid,
                         remote_pgid=observed.pgid,
                         started_at=_epoch_to_iso(observed.started_epoch) or utcnow(),
@@ -2391,6 +2391,23 @@ class Scheduler:
         self._raise_alert("job_failed", f"{job.name or 'job'} collided with another queue's job",
                           job_id=job.id, node=node.name, detail=reason, summary=summary)
         summary["finished"].append({"id": job.id, "state": "failed", "exit_code": None})
+
+    def _bound_node(self, job: Job) -> Optional[str]:
+        """The one node a job outside any lane can run on, when that is known
+        before it starts: named with --node, a pool on a single node, or the
+        only node the queue has. Such a job is handed to that node's agent,
+        which starts it there whether or not the queue host is around."""
+        if job.lane:
+            return None
+        if job.node_constraint:
+            name = job.node_constraint
+        else:
+            members = self._pool_members(job.pool)
+            names = set(members) if members is not None else set(self._configured_nodes)
+            if len(names) != 1:
+                return None
+            name = next(iter(names))
+        return name if name in self._configured_nodes else None
 
     def _lane_gpu_ids(self, job: Job) -> List[int]:
         lane = dbm.get_lane(self.conn, job.lane) if job.lane and job.gpus > 0 else None
@@ -2774,7 +2791,7 @@ class Scheduler:
         Keep charging it until reconciliation proves that attempt finished.
         """
         live = dbm.live_jobs(self.conn, node.name)
-        staged = _runnable_promises(self._staged_jobs(node))
+        staged = self._runnable_promises(self._staged_jobs(node))
         staged_gpu_ids = {j.id: self._lane_gpu_ids(j) for j in staged}
         headroom = int(self.settings["headroom_mb"])
         exclusive = self._gpu_mode() == "exclusive"
@@ -2802,6 +2819,40 @@ class Scheduler:
                 free_mb=max(0, gpu.mem_total_mb - gpu.external_mem_mb - reserved - headroom),
                 jobs=jobs, util_percent=int(gpu.util_percent or 0),
             ))
+        # Jobs whose node chooses their cards are charged where this queue
+        # would have placed them, which is where the agent, ranking the cards
+        # the same way, puts them: the free pool must not take what a job
+        # already handed to the node is about to start on.
+        dynamic = [j for j in staged if j.gpus > 0 and not staged_gpu_ids[j.id]]
+        for job in sorted(dynamic, key=lambda j: (-int(j.priority or 0), j.id)):
+            placement = self._find_placement(
+                job, [node], {node.name: out}, self._max_gpu_jobs(), None, set()
+            )
+            if placement is not None:
+                _charge_budgets(out, placement[1], job.vram_mb)
+        return out
+
+    def _runnable_promises(self, staged: List[Job]) -> List[Job]:
+        """Jobs handed to a node that can run before someone decides something.
+
+        A held job runs only once a person releases it, and in a lane nothing
+        behind it runs either, so neither holds capacity in the meantime. A
+        lane holds its next jobs whatever they wait for, since they start the
+        moment their turn comes; a job outside any lane holds nothing until
+        its dependencies are met, as it would waiting on the queue host.
+        """
+        blocked: Set[str] = set()
+        out = []
+        for job in sorted(staged, key=lambda j: (j.lane or "", _lane_order(j))):
+            if job.lane and job.lane in blocked:
+                continue
+            if job.held_reason:
+                if job.lane:
+                    blocked.add(job.lane)
+                continue
+            if not job.lane and not self._dependencies_ready(job)[0]:
+                continue
+            out.append(job)
         return out
 
     def _schedulable_gpus(self, node: Node):
@@ -2839,14 +2890,21 @@ class Scheduler:
                 if job.gpus <= 0 and job.node:
                     running_cpu[job.node] = running_cpu.get(job.node, 0) + 1
             for node in nodes:
-                cpu_slots[node.name] = max(0, max_cpu_jobs - running_cpu.get(node.name, 0))
+                # The node's agent is about to start these.
+                promised = [job for job in self._runnable_promises(self._staged_jobs(node))
+                            if job.gpus <= 0]
+                cpu_slots[node.name] = max(
+                    0, max_cpu_jobs - running_cpu.get(node.name, 0) - len(promised)
+                )
 
         budgets = {node.name: self._gpu_budgets(node) for node in nodes}
 
         # Lanes are an explicit order a person wrote down, so they are placed
         # before the opportunistic pool competes for the same budget.
         lane_pending = [job for job in pending if job.lane]
-        free_pending = [job for job in pending if not job.lane]
+        # A job bound to one node is that node's agent's to start.
+        free_pending = [job for job in pending
+                        if not job.lane and self._bound_node(job) is None]
         if lane_pending:
             self._dispatch_lanes(
                 lane_pending, nodes, budgets, inventory, headroom, max_jobs, summary
@@ -3040,10 +3098,7 @@ class Scheduler:
         """The node's lanes whose jobs its agent starts."""
         return [lane for lane in dbm.get_lanes(self.conn, node.name) if lane.runner]
 
-    def _lane_run_dir(self, lane: Lane, job: Job, attempt: int) -> Optional[str]:
-        node = dbm.get_node(self.conn, lane.node)
-        if node is None:
-            return None
+    def _node_run_dir(self, node: Node, job: Job, attempt: int) -> Optional[str]:
         try:
             return self.backend(node).executor.run_dir(job.id, attempt)
         except TransportError:
@@ -3081,12 +3136,20 @@ class Scheduler:
         headroom = int(self.settings["headroom_mb"])
         skip = {int(job_id) for job_id in exclude}
         replaced = overrides or {}
+        # A drained, ignored or removed node is handed nothing new. What it
+        # already holds stays there, and its agent starts none of it.
+        accepting = node.is_schedulable and node.name in self._configured_nodes
+
+        def known(job: Job) -> bool:
+            return bool(job.run_dir) and job.synced_node == node.name
         for lane in self._agent_lanes(node):
             jobs = [replaced.get(job.id, job)
                     for job in dbm.lane_jobs(self.conn, lane.name, states=["pending"])]
             for job in sorted(jobs, key=_lane_order):
                 if job.id in skip:
                     continue
+                if summary is not None and not (accepting or known(job)):
+                    break
                 if summary is not None:
                     blocked = self._gate(job, inventory, headroom, summary)
                     if blocked in ("impossible", "gone"):
@@ -3094,7 +3157,7 @@ class Scheduler:
                     job = dbm.get_job(self.conn, job.id)
                     if job is None or job.state != "pending":
                         continue
-                elif not (job.run_dir and job.synced_node == node.name):
+                elif not known(job):
                     break
                 built = self._node_spec(node, lane, job, in_tick=summary is not None)
                 if built == "gone":
@@ -3110,9 +3173,33 @@ class Scheduler:
                 everything[key] = script
                 if fresh:
                     send[key] = script
+        # Jobs bound to this node outside any lane. With no order to keep,
+        # one that cannot be handed over holds up nothing behind it.
+        loose = [replaced.get(job.id, job) for job in dbm.pending_jobs(self.conn)
+                 if not job.lane and job.id not in skip and self._bound_node(job) == node.name]
+        for job in sorted(loose, key=lambda j: (-int(j.priority or 0), j.id)):
+            if summary is not None and not (accepting or known(job)):
+                continue
+            if summary is not None:
+                if self._gate(job, inventory, headroom, summary) in ("impossible", "gone"):
+                    continue
+                job = dbm.get_job(self.conn, job.id)
+                if job is None or job.state != "pending":
+                    continue
+            elif not known(job):
+                continue
+            built = self._node_spec(node, None, job, in_tick=summary is not None)
+            if built is None or built == "gone":
+                continue
+            spec, script, fresh = built
+            key = _spec_key(spec)
+            specs.append(spec)
+            everything[key] = script
+            if fresh:
+                send[key] = script
         return specs, send, everything
 
-    def _node_spec(self, node: Node, lane: Lane, job: Job, *, in_tick: bool):
+    def _node_spec(self, node: Node, lane: Optional[Lane], job: Job, *, in_tick: bool):
         """(spec, script, whether the node may lack the script), "gone" when
         the job left the queue meanwhile, or None when it must wait.
 
@@ -3121,7 +3208,7 @@ class Scheduler:
         once the node has taken it.
         """
         attempt = job.attempt + 1
-        run_dir = job.run_dir or (self._lane_run_dir(lane, job, attempt) if in_tick else None)
+        run_dir = job.run_dir or (self._node_run_dir(node, job, attempt) if in_tick else None)
         if run_dir is None:
             return None
         spec, script = self._build_node_spec(node, lane, job, run_dir)
@@ -3130,8 +3217,8 @@ class Scheduler:
             return spec, script, digest != job.script_sha256
         with dbm.transaction(self.conn):
             current = dbm.get_job(self.conn, job.id)
-            if (current is None or current.state != "pending"
-                    or current.attempt != job.attempt or current.lane != lane.name):
+            if (current is None or current.state != "pending" or current.attempt != job.attempt
+                    or current.lane != (lane.name if lane else None)):
                 return "gone"
             if (current.run_dir != job.run_dir or current.command != job.command
                     or current.vram_mb != job.vram_mb or current.workdir != job.workdir
@@ -3153,18 +3240,30 @@ class Scheduler:
                 dbm.update_job(self.conn, job.id, **updates)
         return spec, script, fresh
 
-    def _build_node_spec(self, node: Node, lane: Lane, job: Job, run_dir: str):
+    def _build_node_spec(self, node: Node, lane: Optional[Lane], job: Job, run_dir: str):
         """The spec and script of `job`'s next attempt in `run_dir`."""
         attempt = job.attempt + 1
         gpu_ids = _lane_job_gpus(lane, job)
+        # No cards known yet: the agent chooses them as the job starts.
+        dynamic = job.gpus > 0 and not gpu_ids
         mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
-        manifest = self._manifest(job, node=lane.node, gpu_ids=gpu_ids,
+        manifest = self._manifest(job, node=node.name, gpu_ids=gpu_ids,
                                   attempt=attempt, allocation_mode=mode)
         script = build_run_script(
             job_id=job.id, job_name=job.name, command=job.command, run_dir=run_dir,
-            workdir=job.workdir, env=job.env, gpu_ids=gpu_ids, node_name=lane.node,
-            manifest=manifest,
+            workdir=job.workdir, env=job.env, gpu_ids=gpu_ids, node_name=node.name,
+            manifest=manifest, assigned_gpus=dynamic,
         )
+        reservation = None
+        if job.gpus > 0:
+            # Recorded in the node's ledger by the agent as it starts the
+            # job, with the cards it chose.
+            reservation = ledger_mod.build_entry(
+                queue_id=self.queue_id, queue_host=records.host_label(),
+                owner=manifest["owner"], job_id=job.id, attempt=attempt, run_dir=run_dir,
+                gpu_ids=gpu_ids, vram_mb=job.vram_mb, mode=mode,
+                kind="lane" if lane else "node",
+            )
         spec = {
             "job_id": job.id,
             "attempt": attempt,
@@ -3173,11 +3272,12 @@ class Scheduler:
             # The agent refuses a run directory holding someone else's job.
             "owner": manifest["owner"],
             "queue_id": self.queue_id,
-            "lane": lane.name,
-            "seq": job.lane_seq or job.id,
+            "lane": lane.name if lane else None,
+            "seq": (job.lane_seq or job.id) if lane else None,
             "priority": int(job.priority or 0),
             "gpus": int(job.gpus),
             "gpu_ids": gpu_ids,
+            "gpu_choices": self._gpu_choices(node, job) if dynamic else [],
             "vram_mb": int(job.vram_mb or 0),
             "gpu_mode": mode,
             "max_runtime_s": job.max_runtime_s,
@@ -3185,13 +3285,21 @@ class Scheduler:
             "depends_any": list(job.depends_any),
             # A held job keeps its place and blocks its lane on the node too.
             "held": job.held_reason,
-            # Recorded in the node's ledger by the agent as it starts the job.
-            "reservation": self._reservation(
-                job, gpu_ids=gpu_ids, attempt=attempt, mode=mode, kind="lane", run_dir=run_dir,
-            ),
+            "reservation": reservation,
             "script_sha256": node_agent.script_digest(script),
         }
         return spec, script
+
+    def _gpu_choices(self, node: Node, job: Job) -> List[int]:
+        """The cards the agent may give a job that names none: the node's
+        queue GPUs, narrowed to its pool's on that node."""
+        if node.gpus:
+            choices = [gpu.index for gpu in self._schedulable_gpus(node)]
+        else:
+            choices = sorted(self._gpu_allowlists.get(node.name) or [])
+        members = self._pool_members(job.pool)
+        allowed = members.get(node.name) if members is not None else None
+        return [index for index in choices if allowed is None or index in allowed]
 
     def _node_deps(self, node: Node, specs: Sequence[dict]) -> Dict[str, dict]:
         """What the node may know about every job its specs wait for.
@@ -3237,6 +3345,12 @@ class Scheduler:
             "headroom_mb": int(self.settings["headroom_mb"]),
             "max_jobs_per_gpu": self._max_gpu_jobs(),
             "max_cpu_jobs_per_node": int(self.settings.get("max_cpu_jobs_per_node") or 0),
+            # CPU jobs this queue started there itself, which count against
+            # the same limit as the agent's own.
+            "cpu_jobs_elsewhere": len([
+                job for job in dbm.live_jobs(self.conn, node.name)
+                if job.gpus <= 0 and self._bound_node(job) != node.name
+            ]),
             "placement": str(self.settings.get("placement") or "spread"),
             "gpu_allowlist": sorted(mask) if mask is not None else None,
             # A drained, ignored or removed node starts nothing new.
@@ -3294,7 +3408,9 @@ class Scheduler:
             if job.synced_node == node.name and job.run_dir
             and f"{job.id}-{job.attempt + 1}" not in sent
         ]
-        busy = any(job.lane and job.run_dir for job in dbm.live_jobs(self.conn, node.name))
+        # Running work the agent started, whose time limit it enforces.
+        busy = any(job.run_dir and (job.lane or self._bound_node(job) == node.name)
+                   for job in dbm.live_jobs(self.conn, node.name))
         legacy = self._legacy_lanes(node)
         agent_key = f"node_agent:{node.name}"
         if not (specs or held_back or busy or legacy or dbm.get_meta(self.conn, agent_key)):
@@ -4212,9 +4328,14 @@ def _with_reason(message: str, detail: Optional[str]) -> str:
 
 
 def _lane_job_gpus(lane: Optional[Lane], job: Job) -> List[int]:
-    """The cards a lane job runs on: all of its lane's for a GPU job, none for
-    a CPU job (or when the lane is unknown)."""
-    return list(lane.gpu_ids) if lane is not None and job.gpus > 0 else []
+    """The cards a job handed to a node runs on, when they are known before
+    it starts: all of its lane's for a lane GPU job, the ones it is pinned to
+    outside a lane, and none for a CPU job or one whose node chooses them."""
+    if job.gpus <= 0:
+        return []
+    if lane is not None:
+        return list(lane.gpu_ids)
+    return [] if job.lane else list(job.gpu_constraint or [])
 
 
 def _shared_charge(
@@ -4291,25 +4412,6 @@ def _int_or_none(value) -> Optional[int]:
         return int(value)
     except (TypeError, ValueError):
         return None
-
-
-def _runnable_promises(staged: List[Job]) -> List[Job]:
-    """Staged jobs that can run before someone decides something.
-
-    A held job runs only once a person releases it, and in a lane nothing
-    behind it runs either, so neither holds capacity in the meantime.
-    """
-    blocked: Set[str] = set()
-    out = []
-    for job in sorted(staged, key=lambda j: (j.lane or "", _lane_order(j))):
-        if job.lane and job.lane in blocked:
-            continue
-        if job.held_reason:
-            if job.lane:
-                blocked.add(job.lane)
-            continue
-        out.append(job)
-    return out
 
 
 def _charge_budgets(budgets: List[GpuBudget], gpu_ids, vram_mb: int) -> None:

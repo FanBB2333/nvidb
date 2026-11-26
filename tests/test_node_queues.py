@@ -169,6 +169,7 @@ def scheduler(tmp_path, cluster):
     conn.close()
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_a_launch_into_a_foreign_directory_is_a_launch_failure(scheduler, cluster):
     scheduler.tick(force=True)
     cluster["box"].foreign_dirs["/fake/box/jobs/1"] = {"owner": FOREIGN, "exit_code": 0}
@@ -522,6 +523,7 @@ def test_another_queues_job_is_charged_its_reservation_once(scheduler, cluster):
     assert _gpu(scheduler).external_mem_mb == 12288
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_its_own_reservations_are_not_counted_twice(scheduler, cluster):
     scheduler.tick(force=True)
     job_id = scheduler.submit("mine", node="box", vram="8G")
@@ -550,6 +552,7 @@ def test_an_exclusive_card_reserved_by_another_queue_is_taken(tmp_path, cluster)
         conn.close()
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_a_card_taken_since_the_probe_is_retried_not_reported(shared, cluster):
     shared.tick(force=True)
     cluster["box"].ledger_late.append(_held(_entry(vram_mb=1024)))
@@ -565,6 +568,7 @@ def test_a_card_taken_since_the_probe_is_retried_not_reported(shared, cluster):
     assert dbm.get_job(shared.conn, job_id).state == "running"
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_a_card_this_queues_agent_took_since_the_probe_is_retried(shared, cluster):
     shared.tick(force=True)
     cluster["box"].ledger_late.append(_held(_entry(queue_id=shared.queue_id, job_id=99,
@@ -575,6 +579,7 @@ def test_a_card_this_queues_agent_took_since_the_probe_is_retried(shared, cluste
     assert summary.get("busy") and not summary["errors"]
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_a_pass_plans_around_the_reservations_it_just_made(shared, cluster):
     """Two jobs placed on one card in one pass: the second launch is checked
     against everything the pass knew of, including the first launch."""

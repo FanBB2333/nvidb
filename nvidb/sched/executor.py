@@ -79,6 +79,9 @@ class JobProbe:
     # Whom the run directory's manifest says it belongs to, or None when it
     # has none. A different owner means another queue's job lives there.
     owner: Optional[str] = None
+    # The cards the manifest names: for a job whose node chose them, the
+    # only record of where it ran.
+    gpu_ids: Optional[List[int]] = None
 
     @property
     def finished(self) -> bool:
@@ -109,6 +112,7 @@ def build_run_script(
     gpu_ids: Optional[Sequence[int]] = None,
     node_name: Optional[str] = None,
     manifest: Optional[Dict] = None,
+    assigned_gpus: bool = False,
 ) -> str:
     """Generate the wrapper script that owns one job's lifetime on a node.
 
@@ -124,6 +128,11 @@ def build_run_script(
     not depend on any queue's database. The wrapper writes it rather than
     the launcher because lane jobs are started by the node's own runner from
     this same script.
+
+    With `assigned_gpus`, the cards are chosen on the node as the job starts
+    and passed in `NVIDB_ASSIGNED_GPUS` (`0,1`): they become
+    `CUDA_VISIBLE_DEVICES` and the manifest's `gpu_ids`, so the script - and
+    its digest - stays the same whichever cards the job gets.
     """
     quoted_dir = shlex.quote(run_dir)
     lines = [
@@ -138,12 +147,23 @@ def build_run_script(
         # finished between two passes looks as though it took no time at all.
         'date +%s > "$NVIDB_JOB_DIR/started" 2>/dev/null || true',
     ]
+    if assigned_gpus:
+        # Digits and commas only: anything else is dropped rather than
+        # written into the manifest or the environment.
+        lines.append('nvidb_gpus=$(printf "%s" "${NVIDB_ASSIGNED_GPUS:-}" | tr -cd "0-9,")')
     if manifest is not None:
         # Best effort and published atomically: a reader sees the whole
         # manifest or none, and a full disk must not stop the job itself.
+        text = manifest_text(dict(manifest, gpu_ids=[]) if assigned_gpus else manifest)
+        if assigned_gpus:
+            head, _sep, tail = text.partition('"gpu_ids":[]')
+            body = (f"printf '%s%s%s\\n' {shlex.quote(head)}"
+                    f' "\\"gpu_ids\\":[$nvidb_gpus]" {shlex.quote(tail)}')
+        else:
+            body = f"printf '%s\\n' {shlex.quote(text)}"
         lines.append(
-            f"printf '%s\\n' {shlex.quote(manifest_text(manifest))}"
-            f' > "$NVIDB_JOB_DIR/{MANIFEST_NAME}.tmp" 2>/dev/null'
+            body
+            + f' > "$NVIDB_JOB_DIR/{MANIFEST_NAME}.tmp" 2>/dev/null'
             f' && mv -f "$NVIDB_JOB_DIR/{MANIFEST_NAME}.tmp" "$NVIDB_JOB_DIR/{MANIFEST_NAME}"'
             " 2>/dev/null || true"
         )
@@ -190,8 +210,11 @@ def build_run_script(
         'export NVIDB_STATUS_FILE="$NVIDB_JOB_DIR/status"',
     ]
 
-    visible = ",".join(str(index) for index in (gpu_ids or []))
-    lines.append(f"export CUDA_VISIBLE_DEVICES={shlex.quote(visible)}")
+    if assigned_gpus:
+        lines.append('export CUDA_VISIBLE_DEVICES="$nvidb_gpus"')
+    else:
+        visible = ",".join(str(index) for index in (gpu_ids or []))
+        lines.append(f"export CUDA_VISIBLE_DEVICES={shlex.quote(visible)}")
 
     for key, value in (env or {}).items():
         # Anything a shell would refuse is dropped rather than emitted as a line
@@ -242,6 +265,11 @@ def _with_launch_lock(run_dir: str, command: str) -> str:
     encoded = base64.b64encode(command.encode("utf-8")).decode("ascii")
     return (f"printf '%s' {shlex.quote(encoded)} | python3 -c "
             f"{shlex.quote(program)} {shlex.quote(run_dir)}")
+
+
+# The manifest's `gpu_ids`, as `0,1`. The manifest is one line of compact
+# JSON, and no other value in it can hold that key unescaped.
+_GPU_IDS_SED = r's/.*"gpu_ids":\[\([0-9,]*\)\].*/\1/p'
 
 
 def _quoted_manifest(directory_var: str) -> str:
@@ -474,6 +502,8 @@ class JobExecutor:
             # where only the first two fields need splitting.
             '  _line=$(tail -n 1 "$_d/status" 2>/dev/null | tr -d "\\n\\r")',
             '  if [ -n "$_line" ]; then echo "STAT|$_id|$_line"; fi',
+            f"  _gpus=$(sed -n {shlex.quote(_GPU_IDS_SED)} {_quoted_manifest('$_d')} 2>/dev/null)",
+            '  if [ -n "$_gpus" ]; then echo "GPUS|$_id|$_gpus"; fi',
             "}",
             f"echo {PROBE_MARKER}",
         ]
@@ -595,7 +625,13 @@ def parse_probe_output(text: str) -> NodeProbe:
         if line in sections:
             section = sections[line]
             continue
-        if section == "jobs" and line.startswith("STAT|"):
+        if section == "jobs" and line.startswith("GPUS|"):
+            parts = line.split("|", 2)
+            job = probe.jobs.get(_maybe_int(parts[1])) if len(parts) == 3 else None
+            if job is not None:
+                job.gpu_ids = [int(index) for index in parts[2].strip().split(",")
+                               if index.isdigit()]
+        elif section == "jobs" and line.startswith("STAT|"):
             # Only the id is delimited; the rest is the status text verbatim.
             parts = line.split("|", 2)
             if len(parts) < 3:

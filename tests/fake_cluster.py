@@ -7,6 +7,8 @@ assert on what the scheduler decides.
 """
 from __future__ import annotations
 
+import json
+import shlex
 from typing import Dict, List, Optional
 
 from nvidb.sched.executor import JobProbe, LaunchBusy, LaunchRejected, LaunchResult, NodeProbe
@@ -321,6 +323,7 @@ class FakeExecutor:
                 timed_out=record.get("timed_out", False),
                 finished_epoch=record.get("finished_epoch"),
                 owner=record.get("owner"),
+                gpu_ids=list(record["gpu_ids"]) or None,
             )
         probe.process_groups = self.node.process_groups()
         probe.disk_free_mb = self.node.disk_free_mb
@@ -372,6 +375,25 @@ class FakeExecutor:
 
     def read_log(self, run_dir, stream="stdout", lines=200):
         return self.node.logs.get(run_dir, "")
+
+
+def _script_parts(script: str, cards: List[int]):
+    """The user command and the manifest a run script carries, as the job
+    sees them once started on `cards`."""
+    command = ""
+    if "# --- job command ---\n" in script:
+        command = script.split("# --- job command ---\n", 1)[1].split(
+            "\n# --- end job command ---", 1)[0]
+    manifest = None
+    for line in script.splitlines():
+        if line.startswith("printf ") and "job.json.tmp" in line:
+            words = shlex.split(line.split(" > ", 1)[0])
+            if len(words) == 3:  # printf '%s\n' TEXT
+                manifest = json.loads(words[2])
+            elif len(words) == 5:  # printf '%s%s%s\n' HEAD GPUS TAIL
+                manifest = json.loads(words[2] + '"gpu_ids":[%s]' % ",".join(
+                    str(index) for index in cards) + words[4])
+    return command, manifest
 
 
 class FakeNodeAgent:
@@ -460,12 +482,100 @@ class FakeNodeAgent:
         if hard or not self.current:
             self.up = False
 
-    def _free_mb(self, gpu_ids) -> int:
-        free = []
-        for index in gpu_ids:
-            gpu = self.node.gpus[index]
-            free.append(gpu.total_mb - gpu.used_mb())
-        return min(free) if free else 0
+    def _reserved_mb(self, record: dict) -> int:
+        """What a running job of this queue reserved: its own record's for a
+        job this agent started, its launch's for one the controller did."""
+        if record.get("vram_mb") is not None:
+            return int(record["vram_mb"])
+        for entry in self.node.reservations:
+            if entry.get("run_dir") == record["run_dir"]:
+                return int(entry.get("vram_mb") or 0)
+        return 0
+
+    def _record_mode(self, record: dict) -> Optional[str]:
+        if record.get("mode"):
+            return record["mode"]
+        for entry in self.node.reservations:
+            if entry.get("run_dir") == record["run_dir"]:
+                return entry.get("mode")
+        return None
+
+    def _admission(self, index: int, needed: int, mode: str) -> Optional[str]:
+        """As the agent's admission judges one card: why not, or None.
+
+        It sees the driver as the node reports it: on a node that hides its
+        processes (WSL) none are listed, and where it hides their memory none
+        is attributed to them.
+        """
+        gpu = self.node.gpus[index]
+        mine = [r for r in self.node.jobs.values() if r["alive"] and index in r["gpu_ids"]]
+        others = [e for e in self.node.ledger if index in (e.get("gpu_ids") or [])]
+        if (mine or others) and (mode == "exclusive" or any(
+                self._record_mode(r) == "exclusive" for r in mine)
+                or any(e.get("mode") == "exclusive" for e in others)):
+            return f"GPU {index} is reserved"
+        listed = {} if self.node.hide_processes else gpu.processes
+        if mode == "exclusive":
+            return f"GPU {index} runs processes" if listed else None
+        if len(mine) >= int(self.config.get("max_jobs_per_gpu") or 99):
+            return f"GPU {index} already runs {len(mine)} of this queue's jobs"
+        blind = self.node.hide_processes or self.node.hide_process_memory
+        reserved = [self._reserved_mb(r) for r in mine] + [int(e.get("vram_mb") or 0)
+                                                           for e in others]
+        if blind and gpu.used_mb() > 0 and reserved:
+            room = gpu.total_mb - max(gpu.used_mb(), sum(reserved))
+        else:
+            pending = sum(max(0, self._reserved_mb(r) - gpu.processes.get(r["gpu_pid"], 0))
+                          for r in mine)
+            pending += sum(int(e.get("vram_mb") or 0) for e in others)
+            room = gpu.total_mb - gpu.used_mb() - pending
+        if room < needed + int(self.config.get("headroom_mb") or 0):
+            return f"GPU {index} has {room} MiB to give"
+        return None
+
+    def _room(self, index: int) -> int:
+        gpu = self.node.gpus[index]
+        return gpu.total_mb - gpu.used_mb()
+
+    def _cards_for(self, spec: dict) -> Optional[List[int]]:
+        """The cards a spec starts on now, [] for a CPU job, or None."""
+        gpus = int(spec.get("gpus") or 0)
+        if gpus <= 0:
+            limit = int(self.config.get("max_cpu_jobs_per_node") or 0)
+            busy = len([e for e in self.current if int(e.get("gpus") or 0) <= 0])
+            busy += int(self.config.get("cpu_jobs_elsewhere") or 0)
+            return None if limit and busy >= limit else []
+        mode = spec.get("gpu_mode") or self.config.get("gpu_mode") or "exclusive"
+        needed = int(spec.get("vram_mb") or 0)
+        named = list(spec.get("gpu_ids") or [])
+        if named:
+            fits = all(self._admission(index, needed, mode) is None for index in named)
+            return named if fits else None
+        fitting = [index for index in spec.get("gpu_choices") or []
+                   if self._admission(index, needed, mode) is None]
+        if len(fitting) < gpus:
+            return None
+        spread = self.config.get("placement") != "pack"
+        fitting.sort(key=lambda index: (-self._room(index) if spread else self._room(index), index))
+        return fitting[:gpus]
+
+    def _start(self, spec: dict, cards: List[int]) -> Optional[dict]:
+        self.specs.remove(spec)
+        if spec.get("run_dir") in self.node.sealed:
+            return None  # cancelled before the withdrawal got here
+        self.claimed.add(self._key(spec))
+        if spec.get("run_dir") in self.node.foreign_dirs:
+            return None  # the real agent leaves such a directory untouched
+        command, manifest = _script_parts(self.scripts.get(self._key(spec), ""), cards)
+        entry = self.node.start_lane_job(dict(spec, gpu_ids=cards, command=command))
+        record = self.node.jobs[spec["job_id"]]
+        record.update(vram_mb=int(spec.get("vram_mb") or 0) if cards else 0, manifest=manifest,
+                      mode=spec.get("gpu_mode") if cards else None)
+        self.node.logs[spec["run_dir"]] = f"$ {command}\n"
+        entry.update(attempt=spec["attempt"], lane=spec.get("lane"), gpu_ids=cards,
+                     gpus=int(spec.get("gpus") or 0))
+        self.current.append(entry)
+        return entry
 
     def _upstream(self, dep) -> Optional[str]:
         info = self.deps.get(str(dep))
@@ -531,20 +641,19 @@ class FakeNodeAgent:
             for spec in lane["queued"]:
                 if busy >= limit or self._readiness(spec)[0] != "ready":
                     break
-                needed = int(spec.get("vram_mb") or 0)
-                if needed and self._free_mb(spec.get("gpu_ids") or []) < needed + int(
-                        config.get("headroom_mb", 0)):
+                cards = self._cards_for(spec)
+                if cards is None:
                     break  # the card filled up with work the queue did not start
-                self.specs.remove(spec)
-                if spec.get("run_dir") in self.node.sealed:
-                    continue  # cancelled before the withdrawal got here
-                self.claimed.add(self._key(spec))
-                if spec.get("run_dir") in self.node.foreign_dirs:
-                    continue  # the real agent leaves such a directory untouched
-                entry = self.node.start_lane_job(spec)
-                entry.update(attempt=spec["attempt"], lane=name, gpu_ids=list(spec.get("gpu_ids") or []))
-                self.current.append(entry)
-                busy += 1
+                if self._start(spec, cards) is not None:
+                    busy += 1
+        loose = sorted((spec for spec in self.specs if not spec.get("lane")),
+                       key=lambda spec: (-int(spec.get("priority") or 0), spec["job_id"]))
+        for spec in loose:
+            if self._readiness(spec)[0] != "ready":
+                continue
+            cards = self._cards_for(spec)
+            if cards is not None:
+                self._start(spec, cards)
 
     def _state(self) -> dict:
         return {

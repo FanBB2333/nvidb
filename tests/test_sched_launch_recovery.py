@@ -164,6 +164,7 @@ def test_uncertain_start_consumes_budget_for_remaining_jobs_in_the_same_tick(que
     assert second not in cluster['big-node'].jobs
 
 
+@pytest.mark.usefixtures("queue_host_places")
 def test_recovery_preserves_the_original_exclusive_allocation(queue, monkeypatch):
     scheduler, cluster = queue
     first = scheduler.submit('first', vram='1G', node='big-node')
