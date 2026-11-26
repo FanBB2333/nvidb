@@ -56,6 +56,16 @@ queue:
   # left runs jobs it can then report nothing about. 0 switches the check off.
   min_disk_free_mb: 512
   include_local: false   # also schedule onto this machine
+  # Node agents: one resident process per queue and node, started over SSH,
+  # that starts every job whose node is already decided - lanes, --node jobs,
+  # single-node pools - so they run while this machine is away.
+  node_spool_root: ".nvidb/spool"  # its spool on each node (relative to $HOME)
+  lane_poll_interval: 3  # seconds between the agent's own looks at its work
+  lane_idle_exit: 900    # seconds with nothing to start before it exits
+  # auto: while it has work, a tagged line in the user's crontab starts it
+  # again after a logout sweep or a reboot (where crontab works); cron: also
+  # report nodes where crontab cannot be used; none: never touch crontab.
+  node_watchdog: auto
 
   # Optional consistent SQLite backups made by `nvidb queue daemon`.
   # Manual snapshots are always available through `nvidb queue backup`.

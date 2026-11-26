@@ -90,10 +90,11 @@ Key options:
   and its note, and waits for a person. Nothing cascades.
 - `--after-any 12` — run once job 12 *finishes*, whatever the outcome. Use this
   when the next step should look at the wreckage rather than skip it.
-- `--timeout SECONDS` — stop an overrunning job. A lane runner enforces this
-  locally with SIGTERM and, after five seconds, SIGKILL for remaining process
-  group members. Ordinary jobs need a controller tick and a reachable node;
-  an unreachable overdue job stays running until its outcome is known.
+- `--timeout SECONDS` — stop an overrunning job. A node agent enforces this
+  locally for the jobs it started, with SIGTERM and, after five seconds,
+  SIGKILL for remaining process group members. Jobs the queue host placed need
+  a controller tick and a reachable node; an unreachable overdue job stays
+  running until its outcome is known.
 - `--retries N` — restart if the process vanishes (node reboot, OOM killer).
   Do not use it for jobs that are not safe to run twice.
 - `--workdir '~/proj'` — use a directory under the execution node's home.
@@ -178,25 +179,35 @@ its card is full of work the queue did not start, the whole lane waits and
 `blocked` in `nvidb queue lanes --json` says which it is. That is deliberate:
 the printed order is a promise about what runs next.
 
-### The lane runner
+### The node agent
 
-Each active lane is driven by an nvidb process living on the node itself, which
-starts every job as its own child. That is why a lane starts its next job the
-instant the previous one exits, instead of waiting for someone to run a
-scheduler pass — a job that ends at 03:00 does not leave the card idle.
+Each node has an nvidb process of the queue's living on it, the node agent. It
+starts every job whose node is already decided — every job of a lane, and every
+job pinned with `--node`, in a pool on a single node, or in a single-node queue —
+as its own child. That is why a lane starts its next job the instant the
+previous one exits, and why work keeps going while the queue host (say, a
+laptop) is asleep: the whole lane, with its dependencies, is already on the
+node. A dependency on a job of the same node is met there; one on another node
+waits for the queue host. A job that names no GPUs gets them from the agent as
+it starts.
 
-It looks after itself: it is started when a lane has work, adopts jobs already
-running if it is restarted, and exits once the lane has been idle for a while.
-You should not normally need to touch it. When a lane is not moving and you
-want to know whether the node's side is alive:
+It looks after itself: it is started when its node has work, adopts jobs
+already running if it is restarted, is started again by the user's cron after a
+logout or reboot (a tagged crontab line, removed when it goes idle), and exits
+once nothing is left for it to start. You should not normally need to touch it.
+When a lane is not moving and you want to know whether the node's side is alive:
 
 ```bash
-nvidb queue lane lab1:0 runner --json       # up? what is it running? what is staged?
-nvidb queue lane lab1:0 runner restart      # never touches the job it started
+nvidb queue lane lab1:0 runner --json       # up? what is it running? what is on the node?
+nvidb queue lane lab1:0 runner restart      # never touches the jobs it started
+nvidb job ls --here                         # on the node: what it holds and runs
 ```
 
-Only the head of the lane is handed to the runner; everything behind it stays a
-local record, which is why reordering is instant and works offline.
+Editing, reordering or cancelling a job the node already holds changes it on
+the node first; if the node started it a moment before, the change is refused
+and the job shows as running. While the node is unreachable such edits and
+moves are refused; a cancel is recorded at once and finished when the node
+answers.
 
 ## Reporting progress from inside a job
 
@@ -391,18 +402,18 @@ already running there can finish. Ignore an unavailable node only when it has no
 running queue jobs; it then disappears from normal status/TUI views and makes no
 SSH connections until it is unignored.
 
-Use `job edit --command '...'` or `job edit --script FILE` to replace an
-unstaged pending job's command. `--script` reads a local UTF-8 file, including
+Use `job edit --command '...'` or `job edit --script FILE` to replace a
+pending job's command. `--script` reads a local UTF-8 file, including
 when the queue host is remote. The two options are mutually exclusive. The job
 keeps its ID, dependencies, lane position, environment, working directory and
 notes; a command-only edit also keeps any dependency hold. `--no-tick` avoids
 starting a scheduling pass after the edit. The command change is recorded in a
 `job_command` event with the previous and replacement text.
 
-Running and finished jobs refuse command edits. A pending job with a `run_dir`
-has already been staged for a runner and also refuses a changed command: it may
-have started on the node before the controller observed it. Do not work around
-this guard by changing the database directly.
+Running and finished jobs refuse command edits. A pending job its node's agent
+holds is edited on the node first, and refused if the node started it a moment
+before or cannot be reached right now: it may be starting there. Do not work
+around this guard by changing the database directly.
 
 ## Things to avoid
 
@@ -443,10 +454,11 @@ An ordinary launch with a lost acknowledgement keeps its original placement
 and attempt for reconciliation. Do not submit a replacement merely because the
 launch response was lost; the original command may already be running.
 
-If a runner restarts while a timed-out group is alive but its job wrapper cannot
-be identified, it stops and preserves the claim, blocking new lane jobs. Check
-the remaining work and the node's `runner.log` before recovery; do not blindly
-kill an old process-group ID or discard its claim to restart dispatch.
+If a node agent restarts while a timed-out group is alive but its job wrapper
+cannot be identified, it leaves the group alone and keeps its cards reserved.
+Check the remaining work and the agent's `agent.log` (in its spool under
+`~/.nvidb/spool/`) before cancelling; do not blindly kill an old process-group
+ID or remove its claim.
 
 An unreachable job past its runtime limit remains `running` with a deduplicated
 `job_overdue` warning until node evidence arrives. Do not requeue it merely
@@ -462,9 +474,9 @@ an extra scheduling tick. JSON parse errors also return JSON (exit status 2).
 manager is separate from editing the queue.
 
 Lane concurrency changes apply to future starts without stopping current jobs.
-Runner restarts adopt running jobs whose process identity can be verified,
-after stopping dispatch safely.
-Lookahead remains 1 by default; upgrading does not enable `all` or `auto`.
+Agent restarts adopt running jobs whose process identity can be verified.
+Past 1.11.0 each node's lane runners are taken over by its node agent on the
+first scheduler pass that reaches it; `lane_lookahead` is ignored.
 
 `job cancel ID... --no-tick --json` can cancel unstaged runner lane
 jobs locally during a tick. It does not contact nodes or change other jobs.

@@ -1,7 +1,20 @@
 # Proposal: dispatch node-bound work while the queue host is offline
 
-Status: design proposed on 2026-11-26; not implemented yet. Written against `main` at 6b265a6
+Status: implemented on branch `feat/offline-dispatch` (2026-11-26), on top of `main` at 998f392
+(1.11.0); see docs/queue.md for the behaviour as built. Written against `main` at 6b265a6
 (1.11.0) on 2026-11-26.
+
+Where the implementation differs from the text below:
+
+- The amend protocol reuses the full sync (`build_sync_command`) instead of a separate
+  `build_amend_command`: the controller builds the node's specs as they will be after the change,
+  syncs them under `spool.lock`, and commits only if the attempt was not claimed.
+- The agent, not `node_sync`, maintains its crontab line: it installs it on start and removes it
+  under the spool lock as it exits idle or stops, so a sync and an exit never race over it.
+- An unreachable cancel leaves an `orphans` row with `pid = NULL`; on reconnect the existing
+  reap path seals the attempt under its launch lock (`cancelled` marker), which the agent and
+  `run.sh` both honour, and stops it if it already started.
+- A drained node is handed no new work; what it already holds stays there, paused.
 
 ## What is wanted
 
