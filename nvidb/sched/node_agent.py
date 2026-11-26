@@ -178,6 +178,12 @@ def attempt_claimed(run_dir):
                for name in ("launch.claimed", "pid", "started", "exit_code"))
 
 
+def attempt_sealed(run_dir):
+    """Whether a cancel sealed this attempt before it started: its run.sh
+    would exit before the command, so it is not started at all."""
+    return os.path.exists(os.path.join(run_dir, "cancelled")) and not attempt_claimed(run_dir)
+
+
 def attempt_state(run_dir, owner):
     """An attempt's state as the queue would call it, from its files alone.
 
@@ -291,7 +297,7 @@ class Job(object):
         # controller - so it never starts twice, whoever else tries.
         with open(os.path.join(run_dir, "launch.lock"), "a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            if attempt_claimed(run_dir):
+            if attempt_claimed(run_dir) or attempt_sealed(run_dir):
                 return False
             open(os.path.join(run_dir, "launch.claimed"), "a").close()
         write_atomic(os.path.join(run_dir, "run.sh"), script, 0o755)
@@ -555,7 +561,7 @@ class Agent(object):
             if spec_key(spec) in self.retired:
                 continue
             run_dir = spec.get("run_dir") or ""
-            if not run_dir or os.path.exists(os.path.join(run_dir, "cancelled")):
+            if not run_dir:
                 continue
             owner = manifest_owner(run_dir)
             if owner and spec.get("owner") and owner != spec["owner"]:
@@ -567,6 +573,11 @@ class Agent(object):
                 continue
             if attempt_claimed(run_dir):
                 self.adopt_unclaimed(spec)
+                continue
+            if attempt_sealed(run_dir):
+                # Cancelled by the queue before its withdrawal reached here.
+                self.say("sealed-%s" % spec_key(spec), "job %s not started: it was cancelled"
+                         % spec.get("job_id"))
                 continue
             out.append(spec)
         return out

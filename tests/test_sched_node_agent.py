@@ -333,6 +333,20 @@ def test_a_held_head_blocks_its_lane(node):
     assert node.log().count("job 1 held: dependency 9 ended as failed") == 1
 
 
+def test_an_attempt_sealed_by_a_cancel_is_never_started(node, tmp_path):
+    """A cancel that reached the node before the withdrawal did."""
+    gate = tmp_path / "gate"
+    node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done"),
+               node.spec(2, "echo two"), node.spec(3, "echo three")])
+    wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    node.run_dir(2).mkdir(parents=True)
+    (node.run_dir(2) / "cancelled").touch()
+    gate.touch()
+    wait_for(lambda: node.exit_code(3) == 0)
+    assert not (node.run_dir(2) / "run.sh").exists()
+    assert "job 2 not started: it was cancelled" in node.log()
+
+
 # --- staying alive, and handing over -------------------------------------------------
 
 def test_a_killed_agent_is_restarted_and_adopts_the_running_job(node, tmp_path):

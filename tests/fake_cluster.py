@@ -66,6 +66,8 @@ class FakeNode:
         self.killed: List[int] = []
         # Jobs whose leftover process was cleaned up after the fact.
         self.reaped: List[int] = []
+        # Run directories a cancel sealed before their attempt started.
+        self.sealed: set = set()
         # Jobs a reap was asked to leave a `cancelled` marker for.
         self.cancel_marked: List[int] = []
         # Run directories that already hold another queue's job, as what a
@@ -327,6 +329,8 @@ class FakeExecutor:
     def reap(self, *, run_dir, pid, pgid=None, grace=5, mark_cancelled=False):
         if not self.node.online:
             raise TransportError(f"{self.node.name}: unreachable")
+        if not pid:
+            self.node.sealed.add(run_dir)  # under the launch lock: it never starts now
         for job_id, record in self.node.jobs.items():
             if (pid and record["pid"] != pid) or record["run_dir"] != run_dir:
                 continue
@@ -532,6 +536,8 @@ class FakeNodeAgent:
                         config.get("headroom_mb", 0)):
                     break  # the card filled up with work the queue did not start
                 self.specs.remove(spec)
+                if spec.get("run_dir") in self.node.sealed:
+                    continue  # cancelled before the withdrawal got here
                 self.claimed.add(self._key(spec))
                 if spec.get("run_dir") in self.node.foreign_dirs:
                     continue  # the real agent leaves such a directory untouched

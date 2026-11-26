@@ -215,3 +215,147 @@ def test_a_job_cancelled_before_its_agent_heard_is_stopped(scheduler, cluster, m
     scheduler.tick(force=True)
     assert _state(scheduler, second) == "cancelled"
     assert not cluster["A"].jobs[second]["alive"]
+
+
+# --- changing what a node holds ----------------------------------------------------
+
+
+def _queued_on_node(cluster, lane="A:0", node="A"):
+    return [spec["job_id"] for spec in _agent(cluster, node).lanes[lane]["queued"]]
+
+
+@pytest.fixture
+def held_lane(scheduler, cluster):
+    """A lane whose head runs and whose next two jobs wait on the node."""
+    head = scheduler.submit("head", lane="A:0", vram="1G")
+    second = scheduler.submit("second", lane="A:0", vram="1G")
+    third = scheduler.submit("third", lane="A:0", vram="1G")
+    scheduler.tick(force=True)
+    assert _state(scheduler, head) == "running"
+    assert _queued_on_node(cluster) == [second, third]
+    return head, second, third
+
+
+def test_a_command_edit_reaches_the_node_before_it_is_recorded(scheduler, cluster, held_lane):
+    _head, second, _third = held_lane
+    scheduler.edit_job(second, command="python new.py")
+    job = dbm.get_job(scheduler.conn, second)
+    script = _agent(cluster).scripts[f"{second}-1"]
+    assert job.command == "python new.py" and "python new.py" in script
+    assert job.script_sha256 == _agent(cluster).specs[0]["script_sha256"]
+
+
+def test_vram_and_dependency_edits_reach_the_node(scheduler, cluster, held_lane):
+    head, second, _third = held_lane
+    scheduler.edit_job(second, vram="2G", add=[head])
+    spec = next(spec for spec in _agent(cluster).specs if spec["job_id"] == second)
+    assert spec["vram_mb"] == 2048 and spec["depends_on"] == [head]
+    assert spec["reservation"]["vram_mb"] == 2048
+    assert _agent(cluster).deps[str(head)]["local"] is True
+
+
+def test_a_reorder_reaches_the_node(scheduler, cluster, held_lane):
+    _head, second, third = held_lane
+    scheduler.lane_swap(second, third)
+    assert _queued_on_node(cluster) == [third, second]
+    scheduler.lane_skip("A:0")
+    assert _queued_on_node(cluster) == [second, third]
+
+
+def test_moving_a_job_out_takes_it_back_from_the_node(scheduler, cluster, held_lane):
+    _head, second, third = held_lane
+    scheduler.lane_assign(second, "A:1")
+    assert _queued_on_node(cluster) == [third]
+    job = dbm.get_job(scheduler.conn, second)
+    assert (job.lane, job.run_dir, job.synced_node) == ("A:1", None, None)
+    scheduler.tick(force=True)
+    assert _state(scheduler, second) == "running"  # A:1 was free
+
+
+def test_cancelling_takes_a_job_back_from_the_node(scheduler, cluster, held_lane):
+    head, second, third = held_lane
+    assert scheduler.cancel(second)
+    assert _queued_on_node(cluster) == [third]
+    cluster["A"].finish_job(head)
+    _agent(cluster).poll()
+    assert second not in cluster["A"].jobs and cluster["A"].jobs[third]["alive"]
+
+
+def test_an_edit_on_a_job_its_node_already_started_is_refused(scheduler, cluster, held_lane):
+    head, second, _third = held_lane
+    cluster["A"].finish_job(head)
+    _agent(cluster).poll()  # starts `second` with no scheduler pass
+    with pytest.raises(ValueError, match="already started on A"):
+        scheduler.edit_job(second, command="too late")
+    job = dbm.get_job(scheduler.conn, second)
+    assert job.state == "running" and job.command == "second"
+    with pytest.raises(ValueError, match="only queued jobs"):
+        scheduler.lane_move(second, to="head")
+
+
+def test_cancelling_a_job_its_node_already_started_stops_it(scheduler, cluster, held_lane):
+    head, second, _third = held_lane
+    cluster["A"].finish_job(head)
+    _agent(cluster).poll()
+    assert scheduler.cancel(second)
+    assert _state(scheduler, second) == "cancelled"
+    assert not cluster["A"].jobs[second]["alive"]
+
+
+def test_a_start_the_node_has_not_reported_yet_is_sealed(scheduler, cluster, held_lane,
+                                                          monkeypatch):
+    """Claimed under the spool lock, but its state file not written yet."""
+    head, second, third = held_lane
+    agent = _agent(cluster)
+    cluster["A"].finish_job(head)
+    agent.poll()
+    monkeypatch.setattr(agent, "_state", lambda: dict(
+        pid=99000, version="fake", current=[], queued=[third], held={}, waiting={}, finished=[]))
+    assert scheduler.cancel(second)
+    assert _state(scheduler, second) == "cancelled"
+    assert not cluster["A"].jobs[second]["alive"]
+    assert dbm.get_job(scheduler.conn, second).run_dir in cluster["A"].sealed
+
+
+def test_an_unreachable_node_refuses_edits(scheduler, cluster, held_lane):
+    _head, second, third = held_lane
+    cluster["A"].online = False
+    for change in (lambda: scheduler.edit_job(second, command="x"),
+                   lambda: scheduler.lane_assign(second, None),
+                   lambda: scheduler.lane_move(third, to="head")):
+        with pytest.raises(ValueError, match="cannot be reached"):
+            change()
+    job = dbm.get_job(scheduler.conn, second)
+    assert (job.command, job.lane, job.synced_node) == ("second", "A:0", "A")
+
+
+def test_a_cancel_while_unreachable_is_finished_on_reconnect(scheduler, cluster, held_lane):
+    head, second, third = held_lane
+    cluster["A"].online = False
+    assert scheduler.cancel(second)
+    assert _state(scheduler, second) == "cancelled"
+    [orphan] = dbm.list_orphans(scheduler.conn, "A")
+    assert orphan["pid"] is None
+    assert orphan["run_dir"] == dbm.get_job(scheduler.conn, second).run_dir
+    # The node, alone, starts it before it hears of the cancel.
+    cluster["A"].online = True
+    cluster["A"].finish_job(head)
+    _agent(cluster).poll()
+    assert cluster["A"].jobs[second]["alive"]
+    scheduler.tick(force=True)
+    assert not cluster["A"].jobs[second]["alive"]
+    assert dbm.list_orphans(scheduler.conn, "A") == []
+    assert _state(scheduler, second) == "cancelled"
+    assert cluster["A"].jobs[third]["alive"]  # the lane carries on past it
+
+
+def test_a_cancel_while_unreachable_never_starts_the_job(scheduler, cluster, held_lane):
+    head, second, third = held_lane
+    cluster["A"].online = False
+    scheduler.cancel(second)
+    cluster["A"].online = True
+    scheduler.tick(force=True)  # seals it before the agent's turn comes
+    cluster["A"].finish_job(head)
+    _agent(cluster).poll()
+    assert second not in cluster["A"].jobs
+    assert cluster["A"].jobs[third]["alive"]

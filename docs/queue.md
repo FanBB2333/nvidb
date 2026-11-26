@@ -91,9 +91,7 @@ slots on its cards and the largest `C` reservations among its running jobs and
 the next ones in line, however many are queued: a serial lane of 50 GB jobs on
 a 72 GB card holds one slot and 50 GB. A held job, and everything behind it in
 its lane, holds nothing until someone releases it.
-The agent pauses new GPU starts when memory probing fails. A handed-over job's
-memory request cannot be edited because it may already have started; cancel
-and resubmit it instead.
+The agent pauses new GPU starts when memory probing fails.
 
 Job attribution defaults to the submitting computer's global Git `user.name`
 and `user.email` (`Name <email>`). Remote submissions carry this identity to
@@ -290,13 +288,17 @@ Large `--script` submissions and lane payloads travel through standard input
 instead of large shell or Python arguments, avoiding the operating system's
 per-argument size limit.
 
-Commands can only change before the job has been handed to its node, which
-for a lane with its runner on is the next scheduler pass. A pending job with a
-`run_dir` may already have started there even though the database has not
-observed it yet, so that edit is refused as `staged`. To change one, turn the
-lane's runner off (`nvidb lane runner LANE off`), which takes back every job
-the agent has not started, edit, and turn it on again. Running and finished
-jobs also refuse command edits.
+A job already handed to its node's agent is changed on the node first, under
+the agent's spool lock, and recorded only once the node has taken the change:
+`job edit` (command, reservation, dependencies), `lane move`/`swap`/`skip`,
+`lane assign` (which takes the job back from the node) and `job cancel` all work
+this way. If the agent started the job a moment before, the start is recorded
+and the edit or move is refused; a cancel then stops the job like any running
+one. While the node cannot be reached, edits and moves of the jobs it holds are
+refused, since it may be starting one of them; a cancel is recorded at once and
+finished on the first pass that reaches the node, which seals the attempt so
+its command never runs, or stops it if it already started. Running and
+finished jobs refuse command edits.
 
 Read commands refresh the queue themselves before printing, so `nvidb job show`
 never reports stale state. Pass `--no-tick` for a pure database read, or

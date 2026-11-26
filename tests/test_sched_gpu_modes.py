@@ -95,9 +95,13 @@ def test_staged_runner_work_blocks_pool_and_overlapping_lane(queue, monkeypatch)
     assert db.get_job(sched.conn, lane).run_dir
     assert db.get_job(sched.conn, overlap).run_dir
     assert db.get_job(sched.conn, pool).state == "pending"
-    for edit in (lambda: sched.edit_job(lane, vram="2G"), lambda: sched.lane_assign(lane, None)):
-        with pytest.raises(ValueError, match="staged"):
-            edit()
+    # Changes reach the node before they are recorded.
+    sched.edit_job(lane, vram="2G")
+    assert [spec["vram_mb"] for spec in runner.specs if spec["job_id"] == lane] == [2048]
+    sched.lane_assign(lane, None)
+    job = db.get_job(sched.conn, lane)
+    assert (job.lane, job.run_dir, job.synced_node) == (None, None, None)
+    assert lane not in [spec["job_id"] for spec in runner.specs]
     sched.cancel(lane)
     sched.cancel(overlap)
     sched.tick(force=True)

@@ -23,7 +23,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _replace_fields
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -995,8 +995,35 @@ class Scheduler:
             ids.pop(index)
 
         ids.insert(target, job_id)
-        dbm.renumber_lane(self.conn, lane_name, ids)
+        self._renumber_lane(lane_name, ids, moved=[job_id])
         return target + 1
+
+    def _renumber_lane(self, lane_name: str, ids: List[int], *, moved: Sequence[int]) -> None:
+        """Write a lane's new order - on its node first, while the node's
+        agent holds the lane's jobs, so it never starts one out of turn.
+
+        Refused when the node cannot be reached, or when a job being moved
+        has already started there. Called with the scheduler lease held.
+        """
+        pending = {job.id: job for job in dbm.lane_jobs(self.conn, lane_name, states=["pending"])}
+        overrides = {job_id: _replace_fields(pending[job_id], lane_seq=position)
+                     for position, job_id in enumerate(ids, start=1) if job_id in pending}
+        for node_name in sorted({self._synced(job) for job in pending.values()} - {None}):
+            try:
+                started, _digests = self._amend_node(
+                    node_name, targets=moved, overrides=overrides
+                )
+            except TransportError as error:
+                raise ValueError(
+                    f"lane {lane_name} is queued on {node_name}, which cannot be reached "
+                    f"({error}); its order cannot change until the node answers"
+                ) from None
+            if started:
+                raise ValueError(
+                    f"job {join_ids(sorted(started))} has already started on {node_name}; "
+                    "the lane's order was left as it was"
+                )
+        dbm.renumber_lane(self.conn, lane_name, ids)
 
     def lane_move(
         self,
@@ -1063,7 +1090,7 @@ class Scheduler:
             ids = [job.id for job in dbm.lane_jobs(self.conn, first.lane, states=["pending"])]
             left, right = ids.index(first_id), ids.index(second_id)
             ids[left], ids[right] = ids[right], ids[left]
-            dbm.renumber_lane(self.conn, first.lane, ids)
+            self._renumber_lane(first.lane, ids, moved=[first_id, second_id])
             dbm.add_event(
                 self.conn,
                 "lane_reordered",
@@ -1088,6 +1115,26 @@ class Scheduler:
                 raise ValueError(
                     f"Job {job_id} is {job.state}; only queued jobs can be assigned"
                 )
+            synced = self._synced(job)
+            if synced:
+                # Taken back from the node first; it is then a local record
+                # that the next pass hands to wherever it now belongs.
+                try:
+                    started, _digests = self._amend_node(
+                        synced, targets=[job_id], exclude=[job_id]
+                    )
+                except TransportError as error:
+                    raise ValueError(
+                        f"Job {job_id} is queued on {synced}, which cannot be reached "
+                        f"({error}); it may start there at any moment, so it cannot "
+                        "move until the node answers"
+                    ) from None
+                if started:
+                    raise ValueError(
+                        f"Job {job_id} has already started on {synced}; "
+                        "only queued jobs can be assigned"
+                    )
+                job = dbm.get_job(self.conn, job_id)
             if job.run_dir:
                 raise ValueError(f"Job {job_id} has already been staged; cancel and resubmit to change its lane")
             previous = job.lane
@@ -1170,7 +1217,7 @@ class Scheduler:
                 return {"lane": target.name, "skipped": None}
             head = ids.pop(0)
             ids.append(head)
-            dbm.renumber_lane(self.conn, target.name, ids)
+            self._renumber_lane(target.name, ids, moved=[head])
             dbm.add_event(
                 self.conn,
                 "lane_reordered",
@@ -1242,11 +1289,13 @@ class Scheduler:
         """Edit a queued job without losing its place or submission metadata.
 
         Commands and VRAM reservations may only change while the job is pending.
-        A command already handed to a runner cannot be replaced: the runner may
-        have started it before the controller has observed that start. The
-        staging transaction protects unstaged runner jobs; other edits take the
-        scheduler lease. Dependency edits retain their existing
-        behaviour: they may also reattach a held job to a replacement upstream.
+        A job already handed to its node's agent is changed there first, under
+        the node's spool lock, and only then here: if the agent has already
+        started it, the start is recorded and the edit refused, and while the
+        node cannot be reached the edit is refused rather than recorded against
+        a job that may be starting there. The staging transaction protects
+        unstaged runner jobs; other edits take the scheduler lease. Dependency
+        edits may also reattach a held job to a replacement upstream.
         """
         vram_mb = parse_size_mb(vram) if vram is not None else None
         if command is not None and not command.strip():
@@ -1261,6 +1310,7 @@ class Scheduler:
                         f"Job {job_id} already finished as {job.state}; "
                         "requeue it before editing its request"
                     )
+                synced = self._synced(job)
                 if vram_mb is not None:
                     if job.gpus > 0 and self._gpu_mode() == "shared" and vram_mb <= 0:
                         raise ValueError("shared GPU mode requires a positive --vram estimate per GPU")
@@ -1269,7 +1319,7 @@ class Scheduler:
                             f"Job {job_id} is {job.state}; only pending jobs can change "
                             "their VRAM reservation"
                         )
-                    if vram_mb != job.vram_mb and job.run_dir:
+                    if vram_mb != job.vram_mb and job.run_dir and not synced:
                         raise ValueError(
                             f"Job {job_id} has already been staged; "
                             "its VRAM reservation cannot be changed safely"
@@ -1280,7 +1330,7 @@ class Scheduler:
                             f"Job {job_id} is {job.state}; only pending jobs can "
                             "change their command"
                         )
-                    if command != job.command and job.run_dir:
+                    if command != job.command and job.run_dir and not synced:
                         raise ValueError(
                             f"Job {job_id} has already been staged on its node; "
                             "its command cannot be changed safely because the "
@@ -1300,50 +1350,85 @@ class Scheduler:
                     for column, values in resolved.items()
                     if values != getattr(job, column)
                 }
-                dependencies_changed = bool(updates)
-                vram_changed = vram_mb is not None and vram_mb != job.vram_mb
-                if vram_changed:
+                if vram_mb is not None and vram_mb != job.vram_mb:
                     updates["vram_mb"] = vram_mb
-                command_changed = command is not None and command != job.command
-                if command_changed:
+                if command is not None and command != job.command:
                     updates["command"] = command
                 if not updates:
                     return job
-
                 # Whatever the hold was about, the dependency answer changed.
                 # A reservation-only edit must not release a held job.
-                if dependencies_changed and job.held_reason:
+                if ("depends_on" in updates or "depends_any" in updates) and job.held_reason:
                     updates["held_reason"] = None
-                dbm.update_job(self.conn, job_id, **updates)
-                if dependencies_changed:
-                    dbm.add_event(
-                        self.conn,
-                        "job_dependencies",
-                        job_id=job_id,
-                        message=(
-                            f"after={join_ids(resolved['depends_on']) or '-'} "
-                            f"after-any={join_ids(resolved['depends_any']) or '-'}"
-                        ),
+                if not synced:
+                    return self._record_edit(job, updates)
+
+            # The node holds the job: change it there before recording it here.
+            try:
+                started, digests = self._amend_node(
+                    synced, targets=[job_id],
+                    overrides={job_id: _replace_fields(job, **updates)},
+                )
+            except TransportError as error:
+                raise ValueError(
+                    f"Job {job_id} is queued on {synced}, which cannot be reached "
+                    f"({error}); it may start there at any moment, so it cannot be "
+                    "changed until the node answers"
+                ) from None
+            if started:
+                raise ValueError(
+                    f"Job {job_id} has already started on {synced}; "
+                    "a running job cannot be edited"
+                )
+            with dbm.transaction(self.conn):
+                current = dbm.get_job(self.conn, job_id)
+                # Still queued on the node, or started there from the edited
+                # spec the moment the node took it: either way the edit holds.
+                kept = current is not None and current.run_dir == job.run_dir and (
+                    (self._synced(current) == synced and current.attempt == job.attempt)
+                    or (current.state == "running" and current.attempt == job.attempt + 1)
+                )
+                if not kept:
+                    raise RuntimeError(
+                        f"job {job_id} changed while its node was being updated; "
+                        "check it and try again"
                     )
-                if vram_changed:
-                    dbm.add_event(
-                        self.conn,
-                        "job_vram",
-                        job_id=job_id,
-                        message=(
-                            f"vram {format_mb(job.vram_mb)} -> {format_mb(vram_mb)}"
-                        ),
-                        data={"before_mb": job.vram_mb, "after_mb": vram_mb},
-                    )
-                if command_changed:
-                    dbm.add_event(
-                        self.conn,
-                        "job_command",
-                        job_id=job_id,
-                        message="updated queued command",
-                        data={"before": job.command, "after": command},
-                    )
-                return dbm.get_job(self.conn, job_id)
+                if job_id in digests:
+                    updates["script_sha256"] = digests[job_id]
+                return self._record_edit(current, updates)
+
+    def _record_edit(self, job: Job, updates: Dict[str, Any]) -> Job:
+        """Write one edit and the events that describe it."""
+        dbm.update_job(self.conn, job.id, **updates)
+        if "depends_on" in updates or "depends_any" in updates:
+            dbm.add_event(
+                self.conn,
+                "job_dependencies",
+                job_id=job.id,
+                message=(
+                    f"after={join_ids(updates.get('depends_on', job.depends_on)) or '-'} "
+                    f"after-any={join_ids(updates.get('depends_any', job.depends_any)) or '-'}"
+                ),
+            )
+        if "vram_mb" in updates:
+            dbm.add_event(
+                self.conn,
+                "job_vram",
+                job_id=job.id,
+                message=(
+                    f"vram {format_mb(job.vram_mb)} -> {format_mb(updates['vram_mb'])}"
+                ),
+                data={"before_mb": job.vram_mb, "after_mb": updates["vram_mb"]},
+            )
+        if "command" in updates:
+            dbm.add_event(
+                self.conn,
+                "job_command",
+                job_id=job.id,
+                message="updated queued command",
+                data={"before": job.command, "after": updates["command"]},
+            )
+        return dbm.get_job(self.conn, job.id)
 
     def _edited_dependencies(
         self,
@@ -1536,6 +1621,20 @@ class Scheduler:
             if job is None or job.is_terminal:
                 return False
             orphan_reason = None
+            synced = self._synced(job)
+            if synced:
+                pending = self._withdraw_for_cancel(job, synced)
+                if pending is not None:
+                    # Closed here now; the node is told on the first pass
+                    # that reaches it, and anything it started is stopped.
+                    with dbm.transaction(self.conn):
+                        dbm.add_orphan(self.conn, node=synced, job_id=job.id,
+                                       run_dir=job.run_dir, pid=None, pgid=None,
+                                       reason=pending)
+                        self._mark_cancelled(job_id, reason)
+                    return True
+                # Adopted as running if the agent had started it.
+                job = dbm.get_job(self.conn, job_id)
             if job.state == "running" and job.node:
                 node = dbm.get_node(self.conn, job.node)
                 if node is not None:
@@ -1546,16 +1645,41 @@ class Scheduler:
                         )
                     except TransportError:
                         orphan_reason = "cancelled while unreachable"
-            elif job.state == "pending" and job.lane:
-                # It may already be staged with the lane's runner, which would
-                # otherwise start a job that has just been called off.
-                self.withdraw_lane_job(job)
             with dbm.transaction(self.conn):
                 if orphan_reason:
                     self._remember_orphan(job, reason=orphan_reason)
                 self._mark_cancelled(job_id, reason)
                 dbm.resolve_job_alerts(self.conn, job_id, "job_overdue")
             return True
+
+    def _withdraw_for_cancel(self, job: Job, synced: str) -> Optional[str]:
+        """Take a cancelled job back from its node's agent.
+
+        Returns None when the node no longer holds it (withdrawn, or started
+        and adopted as running, which the caller then stops), or the reason
+        to remember the attempt for the next pass that reaches the node.
+        """
+        try:
+            started, _digests = self._amend_node(synced, targets=[job.id], exclude=[job.id])
+        except TransportError:
+            return "cancelled while unreachable"
+        if not started:
+            return None
+        current = dbm.get_job(self.conn, job.id)
+        if current is not None and current.state == "running":
+            return None
+        # Claimed, but not reported yet. Sealing the attempt under its launch
+        # lock keeps its command from ever running, and stops it if it did.
+        node = dbm.get_node(self.conn, synced)
+        try:
+            if node is None:
+                raise TransportError(f"node {synced} is not configured")
+            self.backend(node).executor.reap(
+                run_dir=job.run_dir, pid=None, pgid=None, mark_cancelled=True
+            )
+        except TransportError:
+            return "cancelled while unreachable"
+        return None
 
     def _mark_cancelled(self, job_id: int, reason: str) -> None:
         dbm.update_job(
@@ -2931,6 +3055,7 @@ class Scheduler:
         summary: Optional[Dict[str, Any]] = None,
         *,
         exclude: Sequence[int] = (),
+        overrides: Optional[Dict[int, Job]] = None,
     ) -> Tuple[List[dict], Dict[str, str], Dict[str, str]]:
         """What this node's agent is handed: every pending job whose place
         on this node is already decided, in order, with what it waits for.
@@ -2942,6 +3067,10 @@ class Scheduler:
         holds is sent again: a cancel takes work back, it never hands over
         more, and nothing behind a job the node does not have yet goes with it.
 
+        `overrides` replaces jobs by id with how they will be once a change
+        commits - an edit or a new order is shown to the node before the
+        database takes it, and only if the node still holds those jobs.
+
         Returns the specs, the scripts to send (only those the node may lack)
         and every script by attempt, for a node that asks for one again.
         """
@@ -2951,9 +3080,11 @@ class Scheduler:
         inventory = [node] if node.gpus else []
         headroom = int(self.settings["headroom_mb"])
         skip = {int(job_id) for job_id in exclude}
+        replaced = overrides or {}
         for lane in self._agent_lanes(node):
-            for job in sorted(dbm.lane_jobs(self.conn, lane.name, states=["pending"]),
-                              key=_lane_order):
+            jobs = [replaced.get(job.id, job)
+                    for job in dbm.lane_jobs(self.conn, lane.name, states=["pending"])]
+            for job in sorted(jobs, key=_lane_order):
                 if job.id in skip:
                     continue
                 if summary is not None:
@@ -2983,21 +3114,20 @@ class Scheduler:
 
     def _node_spec(self, node: Node, lane: Lane, job: Job, *, in_tick: bool):
         """(spec, script, whether the node may lack the script), "gone" when
-        the job left the queue meanwhile, or None when it must wait."""
+        the job left the queue meanwhile, or None when it must wait.
+
+        Outside a tick nothing is recorded: the job already belongs to the
+        node, and what changes is recorded by whoever asked for the change,
+        once the node has taken it.
+        """
         attempt = job.attempt + 1
         run_dir = job.run_dir or (self._lane_run_dir(lane, job, attempt) if in_tick else None)
         if run_dir is None:
             return None
-        gpu_ids = _lane_job_gpus(lane, job)
-        mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
-        manifest = self._manifest(job, node=lane.node, gpu_ids=gpu_ids,
-                                  attempt=attempt, allocation_mode=mode)
-        script = build_run_script(
-            job_id=job.id, job_name=job.name, command=job.command, run_dir=run_dir,
-            workdir=job.workdir, env=job.env, gpu_ids=gpu_ids, node_name=lane.node,
-            manifest=manifest,
-        )
-        digest = node_agent.script_digest(script)
+        spec, script = self._build_node_spec(node, lane, job, run_dir)
+        digest = spec["script_sha256"]
+        if not in_tick:
+            return spec, script, digest != job.script_sha256
         with dbm.transaction(self.conn):
             current = dbm.get_job(self.conn, job.id)
             if (current is None or current.state != "pending"
@@ -3021,6 +3151,20 @@ class Scheduler:
             fresh = current.synced_node != node.name or current.script_sha256 != digest
             if updates:
                 dbm.update_job(self.conn, job.id, **updates)
+        return spec, script, fresh
+
+    def _build_node_spec(self, node: Node, lane: Lane, job: Job, run_dir: str):
+        """The spec and script of `job`'s next attempt in `run_dir`."""
+        attempt = job.attempt + 1
+        gpu_ids = _lane_job_gpus(lane, job)
+        mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
+        manifest = self._manifest(job, node=lane.node, gpu_ids=gpu_ids,
+                                  attempt=attempt, allocation_mode=mode)
+        script = build_run_script(
+            job_id=job.id, job_name=job.name, command=job.command, run_dir=run_dir,
+            workdir=job.workdir, env=job.env, gpu_ids=gpu_ids, node_name=lane.node,
+            manifest=manifest,
+        )
         spec = {
             "job_id": job.id,
             "attempt": attempt,
@@ -3045,9 +3189,9 @@ class Scheduler:
             "reservation": self._reservation(
                 job, gpu_ids=gpu_ids, attempt=attempt, mode=mode, kind="lane", run_dir=run_dir,
             ),
-            "script_sha256": digest,
+            "script_sha256": node_agent.script_digest(script),
         }
-        return spec, script, fresh
+        return spec, script
 
     def _node_deps(self, node: Node, specs: Sequence[dict]) -> Dict[str, dict]:
         """What the node may know about every job its specs wait for.
@@ -3129,17 +3273,20 @@ class Scheduler:
         payload: Optional[dict] = None,
         probe: Optional[NodeProbe] = None,
         exclude: Sequence[int] = (),
-    ) -> None:
+        overrides: Optional[Dict[int, Job]] = None,
+    ) -> Dict[str, Any]:
         """Keep this node's agent stocked, alive and observed, in one round trip.
 
-        Raises TransportError when the node could not be told: whether it got
-        the new spool or kept the old one is then unknown, and the tick treats
-        the node as down rather than reusing capacity it may have promised.
+        Returns the node's report, with the digest of every script it now
+        holds by job id (`digests`). Raises TransportError when the node could
+        not be told: whether it got the new spool or kept the old one is then
+        unknown, and the tick treats the node as down rather than reusing
+        capacity it may have promised.
         """
         backend = self.backend(node)
         in_tick = summary is not None and payload is not None
         specs, send, everything = self._node_specs(
-            node, summary if in_tick else None, exclude=exclude
+            node, summary if in_tick else None, exclude=exclude, overrides=overrides
         )
         sent = {_spec_key(spec) for spec in specs}
         held_back = [
@@ -3151,7 +3298,8 @@ class Scheduler:
         legacy = self._legacy_lanes(node)
         agent_key = f"node_agent:{node.name}"
         if not (specs or held_back or busy or legacy or dbm.get_meta(self.conn, agent_key)):
-            return  # this node's agent has never been, and need not be, told anything
+            # This node's agent has never been, and need not be, told anything.
+            return {"claimed": [], "taken": [], "digests": {}}
         deps = self._node_deps(node, specs)
         config = self._node_agent_config(node)
         check = {f"{job.id}-{job.attempt + 1}": job.run_dir for job in held_back}
@@ -3209,6 +3357,42 @@ class Scheduler:
                 dbm.replace_node_gpus(self.conn, node.name, self._build_gpu_states(
                     node, payload, probe, dbm.live_jobs(self.conn, node.name)
                 ))
+        return dict(report, digests={spec["job_id"]: spec["script_sha256"] for spec in specs})
+
+    def _amend_node(
+        self,
+        node_name: str,
+        *,
+        targets: Sequence[int],
+        overrides: Optional[Dict[int, Job]] = None,
+        exclude: Sequence[int] = (),
+    ) -> Tuple[Set[int], Dict[int, str]]:
+        """Change what a node's agent holds before the queue records the change.
+
+        One round trip under the node's spool lock: jobs the agent has not
+        started are updated, reordered (`overrides`) or withdrawn (`exclude`)
+        there, and the ones of `targets` it had already started are returned
+        instead - adopted as running from the agent's own report when it lists
+        them - so the caller can refuse the change rather than record one the
+        node never made. Also returns the digest of each script the node holds.
+
+        The caller holds the scheduler lease, so no pass can sync the node
+        between this and the commit. Raises TransportError when the node
+        cannot be told.
+        """
+        node = dbm.get_node(self.conn, node_name)
+        if node is None:
+            raise TransportError(f"node {node_name} is not configured")
+        report = self._sync_node_agent(node, None, exclude=exclude, overrides=overrides)
+        started = {int(entry["job_id"]) for entry in report.get("claimed") or []}
+        started |= {int(key.split("-")[0]) for key in report.get("taken") or []}
+        return started & {int(job_id) for job_id in targets}, report.get("digests") or {}
+
+    def _synced(self, job: Optional[Job]) -> Optional[str]:
+        """The node whose agent holds `job`'s next attempt, or None."""
+        if job is not None and job.state == "pending" and job.run_dir and job.synced_node:
+            return job.synced_node
+        return None
 
     def _renew_if_ticking(self, in_tick: bool) -> None:
         if in_tick:
@@ -3342,23 +3526,6 @@ class Scheduler:
             summary.setdefault("reaped", []).append(
                 {"job": job.id, "node": node.name, "pid": pid}
             )
-
-    def withdraw_lane_job(self, job: Job) -> None:
-        """Take a synced job back from its node's agent, best effort.
-
-        Called when a queued lane job is cancelled. The next sync would drop
-        the spec anyway; doing it now closes the window in which the agent
-        starts a job that has just been called off.
-        """
-        if not job.run_dir or not job.synced_node:
-            return
-        node = dbm.get_node(self.conn, job.synced_node)
-        if node is None:
-            return
-        try:
-            self._sync_node_agent(node, None, exclude=[job.id])
-        except TransportError:
-            pass  # the next tick's sync withdraws it
 
     def stop_lane_runner(
         self, lane: str, *, hard: bool = False, restart: bool = False

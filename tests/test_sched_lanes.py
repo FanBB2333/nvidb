@@ -250,11 +250,12 @@ def test_a_vram_edit_allows_an_unstaged_lane_job_to_fit(
     # Handed to the node all the same: it starts there once the card has room.
     assert job.synced_node == "small-node"
 
-    with pytest.raises(ValueError, match="staged"):
-        scheduler.edit_job(job_id, vram="2G")
-    cluster["small-node"].clear_gpu(0)
+    scheduler.edit_job(job_id, vram="2G")  # the node takes the smaller reservation
     scheduler.tick(force=True)
-    assert dbm.get_job(scheduler.conn, job_id).state == "running"
+
+    job = dbm.get_job(scheduler.conn, job_id)
+    assert job.vram_mb == 2048
+    assert job.state == "running"
 
 
 def test_an_edited_command_is_delivered_to_the_lane_runner(scheduler, cluster, monkeypatch):
@@ -303,16 +304,24 @@ def test_moving_a_job_to_the_head_makes_it_run_next(scheduler, cluster):
     assert dbm.get_job(scheduler.conn, ids[3]).state == "running"
 
 
-def test_reordering_needs_no_contact_with_the_node(scheduler, cluster):
-    """The queue behind the running job is a local record, so it stays
-    editable while the machine is unreachable."""
+def test_reordering_reaches_the_node_before_it_is_recorded(scheduler, cluster):
+    """The node holds the whole lane, so the new order must reach it first:
+    while it cannot be reached the order stays as it is, rather than one the
+    node would not follow."""
     scheduler.tick(force=True)
     ids = _fill(scheduler, "small-node:0", 3)
     scheduler.tick(force=True)
     cluster["small-node"].online = False
 
+    with pytest.raises(ValueError, match="cannot be reached"):
+        scheduler.lane_move(ids[2], to="head")
+    assert _queue_ids(scheduler, "small-node:0") == [ids[1], ids[2]]
+
+    cluster["small-node"].online = True
     scheduler.lane_move(ids[2], to="head")
     assert _queue_ids(scheduler, "small-node:0") == [ids[2], ids[1]]
+    agent = cluster.backends["small-node"].runner
+    assert [spec["job_id"] for spec in agent.lanes["small-node:0"]["queued"]] == [ids[2], ids[1]]
 
 
 def test_move_before_and_after_place_relative_to_another_job(scheduler):
@@ -422,11 +431,8 @@ def test_a_job_can_leave_its_lane_for_the_free_pool(scheduler):
     scheduler.submit("head", lane="big-node:0", vram="1G")
     queued = scheduler.submit("queued", lane="big-node:0", vram="1G")
     scheduler.tick(force=True)  # the head starts, `queued` waits behind it on the node
-    with pytest.raises(ValueError, match="staged"):
-        scheduler.lane_assign(queued, None)
 
-    scheduler.set_lane_runner("big-node:0", False)  # takes the lane's jobs back
-    scheduler.lane_assign(queued, None)
+    scheduler.lane_assign(queued, None)  # taken back from the node first
     job = dbm.get_job(scheduler.conn, queued)
     assert job.lane is None
     assert job.lane_seq is None
