@@ -857,28 +857,25 @@ without the ledger are seen through NVML alone, as before.
 ---
 ## Upgrade notes
 
-### Upgrading past 1.11.0: node agents
+### Upgrading to 1.11.0
 
-No migration step. Each node's lane runners are replaced by one node agent on
-the first scheduler pass that reaches the node: every runner is asked to stop
-dispatching, the job it was running is handed to the agent, which keeps
-watching it, and the runner's spool under `~/.nvidb/lanes/` is fenced. Restart
-whatever still runs the old code against the queue — the keeper or daemon,
-and any `nvidb job wait` — after upgrading: an older process that tries to
-stage into a fenced spool fails loudly instead of starting a runner beside the
-agent. `lane_lookahead` is accepted and ignored, since every pending lane job
-is handed over.
+No migration step, and nothing that runs is stopped. Restart whatever still
+runs the old code against the queue after upgrading — the keeper or daemon,
+and any `nvidb job wait`: older processes neither write manifests nor read the
+ledger, and one that tries to stage into a lane spool a node agent has taken
+over fails loudly instead of starting a runner beside the agent.
 
-### Upgrading past 1.10.1: queues that share nodes
-
-No migration step. On first open, a queue database records its identity and
-where it keeps its files on nodes: a queue that has launched jobs keeps the
-flat layout, a new one gets `q-<id>` directories. Restart whatever still runs
-the old code against the queue after upgrading — the keeper or daemon, and any
-`nvidb job wait` — since older processes neither write manifests nor read the
-ledger. The lane runner changed, so the first scheduler pass replaces each
-running runner the usual way: the old one stops dispatching, and its running
-jobs keep running and are adopted by the new one.
+- **Queues that share nodes.** On first open, a queue database records its
+  identity and where it keeps its files on nodes: a queue that has launched
+  jobs keeps the flat layout for its job directories, a new one gets `q-<id>`
+  directories.
+- **Node agents.** Each node's lane runners are replaced by one node agent on
+  the first scheduler pass that reaches the node: every runner is asked to stop
+  dispatching, the job it was running is handed to the agent, which keeps
+  watching it to the end, and the runner's spool under `~/.nvidb/lanes/` is
+  fenced. `lane_lookahead` is accepted and ignored, since every pending lane
+  job is handed over. While it has work, each agent keeps one tagged line in
+  the user's crontab (`node_watchdog`, above).
 
 ### Upgrading to 1.10.1
 

@@ -480,8 +480,8 @@ manager is separate from editing the queue.
 
 Lane concurrency changes apply to future starts without stopping current jobs.
 Agent restarts adopt running jobs whose process identity can be verified.
-Past 1.11.0 each node's lane runners are taken over by its node agent on the
-first scheduler pass that reaches it; `lane_lookahead` is ignored.
+From 1.11.0 on, each node's lane runners are taken over by its node agent on
+the first scheduler pass that reaches it; `lane_lookahead` is ignored.
 
 `job cancel ID... --no-tick --json` can cancel unstaged runner lane
 jobs locally during a tick. It does not contact nodes or change other jobs.

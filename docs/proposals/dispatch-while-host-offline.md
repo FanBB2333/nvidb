@@ -1,8 +1,8 @@
 # Proposal: dispatch node-bound work while the queue host is offline
 
-Status: implemented on branch `feat/offline-dispatch` (2026-11-26), on top of `main` at 998f392
-(1.11.0); see docs/queue.md for the behaviour as built. Written against `main` at 6b265a6
-(1.11.0) on 2026-11-26.
+Status: implemented for 1.11.0 on branch `feat/offline-dispatch` (2026-11-26), on top of `main`
+at 998f392; see docs/queue.md for the behaviour as built. Written against `main` at 6b265a6
+(1.10.1 plus unreleased work) on 2026-11-26.
 
 Where the implementation differs from the text below:
 
