@@ -111,12 +111,12 @@ def _finished_dir(root, name, *, exit_code=0, manifest=None, command="echo done"
 
 
 def test_a_job_from_before_manifests_is_described_by_its_files(root):
-    _finished_dir(root, "12", job_name="legacy run", node="lab1", gpus="0,1",
+    _finished_dir(root, "12", job_name="legacy run", node="lab3", gpus="0,1",
                   command="python a.py\npython b.py")
     [record] = records.scan(root)
     assert record.partial and record.queue_label == "?"
     assert (record.job_id, record.attempt, record.state, record.exit_code) == (12, 1, "completed", 0)
-    assert record.name == "legacy run" and record.node == "lab1"
+    assert record.name == "legacy run" and record.node == "lab3"
     assert record.gpu_ids == [0, 1] and record.workdir == "~/project"
     assert record.command == "python a.py\npython b.py"
     assert record.started_at == "2023-11-14T22:13:20+00:00"
