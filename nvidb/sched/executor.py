@@ -193,7 +193,14 @@ def build_run_script(
         '  rm -f "$NVIDB_JOB_DIR/exit_code.tmp" 2>/dev/null',
         '  printf "%s" "$nvidb_status" > "$NVIDB_JOB_DIR/exit_code" 2>/dev/null',
         "}",
-        "trap nvidb_finish EXIT",
+        # A job its node's agent started wakes the agent as it ends, in case
+        # the agent died meanwhile: where there is no cron, nothing else would.
+        "nvidb_wake() {",
+        '  [ -n "${NVIDB_SPOOL_DIR:-}" ] && [ -f "$NVIDB_SPOOL_DIR/ensure.sh" ] &&'
+        ' /bin/sh "$NVIDB_SPOOL_DIR/ensure.sh" >/dev/null 2>&1 < /dev/null',
+        "  return 0",
+        "}",
+        "trap 'nvidb_finish; nvidb_wake' EXIT",
         # Handling the signals explicitly is what lets the EXIT trap run when a
         # job is cancelled, instead of the status vanishing with the process.
         "trap 'exit 143' TERM",

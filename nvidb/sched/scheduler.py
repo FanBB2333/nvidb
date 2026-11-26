@@ -137,6 +137,10 @@ DEFAULT_SETTINGS = {
     "lane_poll_interval": 3,
     # How long a node agent stays resident with nothing it could start.
     "lane_idle_exit": 900,
+    # Whether a node agent has the user's cron start it again after a logout
+    # or a reboot took it away, while it has work: `auto` where crontab
+    # works, `cron` to report a node where it does not, `none` never.
+    "node_watchdog": "auto",
 }
 
 _SETTING_CONVERTERS = {
@@ -312,12 +316,12 @@ class NodeBackend:
         return report, node_agent.parse_state(result.stdout), node_agent.parse_agent(result.stdout)
 
     def node_stop(self, *, node_name: str, spool_root: str, hard: bool, timeout: float,
-                  restart: bool = False) -> None:
+                  restart: bool = False, queue_id: str = "") -> None:
         """Ask the node's agent to exit, without touching the jobs it started."""
         result = self.transport.run(
             node_agent.build_stop_command(
                 node_name=node_name, spool_root=spool_root, hard=hard, restart=restart,
-                timeout=timeout,
+                timeout=timeout, queue_id=queue_id,
             ),
             timeout=timeout + 15,
         )
@@ -3367,7 +3371,12 @@ class Scheduler:
             "idle_exit": float(
                 self.settings.get("lane_idle_exit") or node_agent.DEFAULT_IDLE_EXIT
             ),
+            "watchdog": self._watchdog_mode(),
         }
+
+    def _watchdog_mode(self) -> str:
+        mode = str(self.settings.get("node_watchdog") or "auto").lower()
+        return mode if mode in ("auto", "cron", "none") else "auto"
 
     def _legacy_lanes(self, node: Node) -> List[dict]:
         """Lane runner spools from before node agents, until this node's
@@ -3466,6 +3475,12 @@ class Scheduler:
                 dbm.update_job(self.conn, job.id, **updates)
 
         self._record_agent_state(node, state if agent_pid else None)
+        if (summary is not None and state and agent_pid and self._watchdog_mode() == "cron"
+                and state.get("watchdog") == "absent"):
+            summary["errors"].append({
+                "node": node.name,
+                "error": "node_watchdog is cron, but crontab cannot be used there",
+            })
         if state:
             self._adopt_agent_state(node, state, summary if summary is not None else {})
             if in_tick:
@@ -3659,6 +3674,7 @@ class Scheduler:
         self.backend(node).node_stop(
             node_name=node.name,
             spool_root=self._spool_root(),
+            queue_id=self.queue_id,
             hard=hard,
             restart=restart,
             timeout=float(self.settings["probe_timeout"]),

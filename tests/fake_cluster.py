@@ -687,7 +687,8 @@ class FakeBackend:
             raise TransportError(f"{self.name}: unreachable")
         return self.runner.sync(list(specs), deps, scripts, config, want_agent, check)
 
-    def node_stop(self, *, node_name, spool_root=None, hard=False, timeout=None, restart=False):
+    def node_stop(self, *, node_name, spool_root=None, hard=False, timeout=None, restart=False,
+                  queue_id=""):
         if not self.node.online:
             raise TransportError(f"{self.name}: unreachable")
         if not restart:  # a restarted agent is up again at once

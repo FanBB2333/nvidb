@@ -178,6 +178,38 @@ def attempt_claimed(run_dir):
                for name in ("launch.claimed", "pid", "started", "exit_code"))
 
 
+def shell_quote(text):
+    return "'" + text.replace("'", "'\\''") + "'"
+
+
+def crontab_lines():
+    """The user's crontab, [] when they have none, None when cron is not
+    usable here."""
+    try:
+        process = subprocess.Popen(["crontab", "-l"], stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, stdin=open(os.devnull, "rb"))
+        out, err = process.communicate(timeout=COMMAND_TIMEOUT)
+    except Exception:
+        return None
+    if process.returncode != 0:
+        return [] if b"no crontab" in err.lower() else None
+    return out.decode("utf-8", "replace").splitlines()
+
+
+def write_crontab(lines):
+    """Replace the user's crontab with `lines`; none removes it."""
+    try:
+        if not lines:
+            return subprocess.call(["crontab", "-r"], stdout=open(os.devnull, "wb"),
+                                   stderr=open(os.devnull, "wb"), timeout=COMMAND_TIMEOUT) == 0
+        process = subprocess.Popen(["crontab", "-"], stdin=subprocess.PIPE,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process.communicate(("\n".join(lines) + "\n").encode("utf-8"), timeout=COMMAND_TIMEOUT)
+        return process.returncode == 0
+    except Exception:
+        return False
+
+
 def attempt_sealed(run_dir):
     """Whether a cancel sealed this attempt before it started: its run.sh
     would exit before the command, so it is not started at all."""
@@ -375,6 +407,8 @@ class Job(object):
 
 class Agent(object):
     def __init__(self):
+        self.lock = None
+        self.watchdog = "off"
         self.current = []
         self.finished = []
         self.idle_since = time.time()
@@ -385,6 +419,40 @@ class Agent(object):
         self.said = {}
         self.retired = set()
         self.queued = []
+
+    def watchdog_tag(self, config):
+        return "# nvidb-watchdog:%s:%s" % (config.get("queue_id") or "-", os.path.basename(SPOOL))
+
+    def install_watchdog(self, config):
+        """Have cron run ensure.sh every minute while this spool has work.
+
+        cron runs outside any login session, so it starts an agent again
+        after a logout swept this one away, or a reboot. One tagged line in
+        the user's own crontab, which is otherwise left exactly as it was.
+        """
+        if (config.get("watchdog") or "auto") == "none":
+            return "off"
+        lines = crontab_lines()
+        if lines is None:
+            return "absent"
+        tag = self.watchdog_tag(config)
+        entry = "* * * * * /bin/sh %s >/dev/null 2>&1 %s" % (
+            shell_quote(os.path.join(SPOOL, "ensure.sh")), tag)
+        if entry in lines:
+            return "installed"
+        if write_crontab([line for line in lines if tag not in line] + [entry]):
+            return "installed"
+        return "absent"
+
+    def remove_watchdog(self, config):
+        """Leave no trace in cron once there is nothing left to watch over."""
+        lines = crontab_lines()
+        if not lines:
+            return
+        tag = self.watchdog_tag(config)
+        kept = [line for line in lines if tag not in line]
+        if len(kept) != len(lines) and not write_crontab(kept):
+            log("could not remove the watchdog from crontab")
 
     def say(self, key, message):
         """Log a reason once per change, not once per poll."""
@@ -778,6 +846,7 @@ class Agent(object):
             "pid": os.getpid(),
             "at": time.time(),
             "stopping": self.stopping,
+            "watchdog": self.watchdog,
             "queue_id": config.get("queue_id"),
             "current": [{
                 "job_id": job.job_id, "attempt": job.attempt, "pid": job.pid,
@@ -817,6 +886,8 @@ class Agent(object):
             pass
         self.recover()
         log("node agent up (version %s, pid %d)" % (VERSION, os.getpid()))
+        startup = read_json(CONFIG, {})
+        self.watchdog = self.install_watchdog(startup if isinstance(startup, dict) else {})
 
         code = EXIT_DONE
         while True:
@@ -838,28 +909,44 @@ class Agent(object):
                 queue = queue if isinstance(queue, dict) else {}
                 self.absorb_claims()
                 self.dispatch(config, queue)
-            self.publish(config, queue)
+                self.publish(config, queue)
 
-            if self.stopping and not self.current:
-                log("stopping: no running jobs")
-                break
-            idle_exit = float(config.get("idle_exit") or DEFAULT_IDLE_EXIT)
-            if self.current or self.progressable:
-                self.idle_since = time.time()
-            elif time.time() - self.idle_since > idle_exit:
-                # Nothing could start without the queue host. Exiting keeps
-                # idle machines free of processes; the next sync, or the
-                # watchdog, starts an agent again when there is work.
-                log("nothing to start for %.0fs; exiting" % (time.time() - self.idle_since))
-                break
+                leaving = None
+                idle_exit = float(config.get("idle_exit") or DEFAULT_IDLE_EXIT)
+                if self.stopping and not self.current:
+                    leaving = "stopping: no running jobs"
+                elif self.current or self.progressable:
+                    self.idle_since = time.time()
+                elif time.time() - self.idle_since > idle_exit:
+                    # Nothing could start without the queue host. Exiting
+                    # keeps idle machines free of processes; the next sync
+                    # starts an agent again when there is work.
+                    leaving = "nothing to start for %.0fs; exiting" % (
+                        time.time() - self.idle_since)
+                if leaving:
+                    # Still under the spool lock: a sync that lands before
+                    # this has its work seen above, and one that lands after
+                    # finds no agent and starts one.
+                    self.remove_watchdog(config)
+                    self.leave()
+            if leaving:
+                log(leaving)
+                return code
             time.sleep(float(config.get("interval") or DEFAULT_INTERVAL))
 
+        self.leave()
+        return code
+
+    def leave(self):
+        """Give up the spool to whichever agent comes next."""
         if read_int(PIDFILE) == os.getpid():
             try:
                 os.unlink(PIDFILE)
             except OSError:
                 pass
-        return code
+        if self.lock is not None:
+            self.lock.close()
+            self.lock = None
 
 
 if __name__ == "__main__":
@@ -903,7 +990,10 @@ done
 # to run at any time, from a sync, a job's exit or a watchdog: two that race
 # both start one, and the second agent finds the spool taken and leaves.
 ENSURE_SCRIPT = r'''#!/bin/sh
-# nvidb node agent: start one if this spool has work and nobody runs it
+# nvidb node agent: start one if this spool has work and nobody runs it.
+# Also run by cron, and by a job as it ends, so it must be cheap and safe
+# to run at any time.
+PATH="$PATH:/usr/local/bin:/usr/bin:/bin"
 d=$(cd "$(dirname "$0")" && pwd) || exit 1
 [ -f "$d/agent.py" ] && [ -f "$d/supervisor.sh" ] || exit 0
 [ -f "$d/stop" ] && exit 0
@@ -915,10 +1005,13 @@ fi
 ls "$d/claimed/"*.json >/dev/null 2>&1 || grep -q '"job_id"' "$d/queue.json" 2>/dev/null || exit 0
 py=$(cat "$d/python" 2>/dev/null | tr -d '\n\r')
 [ -n "$py" ] || py=python3
+# A session of its own, so neither a closing SSH connection nor a job's
+# process group being signalled takes the agent with it.
 if command -v setsid >/dev/null 2>&1; then
   setsid /bin/sh "$d/supervisor.sh" "$d" "$py" >> "$d/agent.log" 2>&1 < /dev/null &
 else
-  nohup /bin/sh "$d/supervisor.sh" "$d" "$py" >> "$d/agent.log" 2>&1 < /dev/null &
+  "$py" -c 'import os, sys; os.setsid(); os.execv("/bin/sh", ["/bin/sh"] + sys.argv[1:])' \
+    "$d/supervisor.sh" "$d" "$py" >> "$d/agent.log" 2>&1 < /dev/null &
 fi
 exit 0
 '''
@@ -1202,7 +1295,9 @@ def build_sync_command(
         "  " + _write_file('"$d/ensure.sh"', ENSURE_SCRIPT, executable=True) + " || exit 1",
         f'  echo {shlex.quote(AGENT_VERSION)} > "$d/agent.version"',
         "fi",
-        f'printf "%s\\n" {shlex.quote(python_exe)} > "$d/python"',
+        # By its full path: cron, which also runs ensure.sh, has a short PATH.
+        f'py=$(command -v {shlex.quote(python_exe)} 2>/dev/null || printf %s {shlex.quote(python_exe)})',
+        'printf "%s\\n" "$py" > "$d/python"',
     ]
     if want_agent:
         lines += ['rm -f "$d/stop"', '/bin/sh "$d/ensure.sh" || true']
@@ -1219,7 +1314,8 @@ def build_sync_command(
 
 
 def build_stop_command(*, node_name: str, spool_root: str, hard: bool = False,
-                       restart: bool = False, timeout: float = 15.0) -> str:
+                       restart: bool = False, timeout: float = 15.0,
+                       queue_id: str = "") -> str:
     """Stop the node's agent, or restart it, without touching a running job.
 
     A soft stop lets the agent finish watching its running jobs first; a
@@ -1234,6 +1330,18 @@ def build_stop_command(*, node_name: str, spool_root: str, hard: bool = False,
         lines += [': > "$d/restart"', 'rm -f "$d/stop"', '/bin/sh "$d/ensure.sh" 2>/dev/null || true']
     else:
         lines.append(': > "$d/stop"')
+        # A stopped agent is not to be started again by cron either. Its
+        # line goes, and the rest of the crontab stays as it was.
+        tag = shlex.quote(f"# nvidb-watchdog:{queue_id or '-'}:")
+        lines += [
+            'if command -v crontab >/dev/null 2>&1 && t=$(crontab -l 2>/dev/null); then',
+            f'  tag={tag}"$(basename "$d")"',
+            '  if printf "%s\\n" "$t" | grep -F -q -- "$tag"; then',
+            '    k=$(printf "%s\\n" "$t" | grep -v -F -- "$tag")',
+            '    if [ -n "$k" ]; then printf "%s\\n" "$k" | crontab -; else crontab -r; fi',
+            "  fi",
+            "fi",
+        ]
     if hard and not restart:
         lines += [
             'p=$(cat "$d/agent.pid" 2>/dev/null | tr -d " \\n\\r")',

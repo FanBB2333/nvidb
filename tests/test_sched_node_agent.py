@@ -39,6 +39,8 @@ class Node:
             "headroom_mb": 512, "max_jobs_per_gpu": 4, "paused": False,
             "lanes": {LANE: {"gpu_ids": [0], "concurrency": 1, "paused": False}},
             "interval": 0.05, "idle_exit": 1.0,
+            # Never the developer's own crontab: watchdog tests bring their own.
+            "watchdog": "none",
         }
 
     def spec(self, job_id, command, *, seq=None, lane=LANE, attempt=1, depends_on=(),
@@ -91,6 +93,41 @@ class Node:
                        + rows + "\nEOF\n;; esac\n")
         smi.chmod(0o755)
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env.get('PATH', '')}"
+
+    def fake_cron(self, tmp_path, existing=None):
+        """Put a `crontab` on the agent's PATH that keeps the table in a file;
+        returns that file. `existing` lines are already in it."""
+        bin_dir = tmp_path / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        table = tmp_path / "crontab.txt"
+        if existing is not None:
+            table.write_text("".join(line + "\n" for line in existing))
+        cron = bin_dir / "crontab"
+        cron.write_text(
+            "#!/bin/sh\n"
+            f"f={table}\n"
+            'case "$1" in\n'
+            '  -l) [ -f "$f" ] && { cat "$f"; exit 0; }; echo "no crontab for tester" >&2; exit 1 ;;\n'
+            '  -r) rm -f "$f"; exit 0 ;;\n'
+            '  -) cat > "$f"; exit 0 ;;\n'
+            "esac\nexit 2\n")
+        cron.chmod(0o755)
+        self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env.get('PATH', '')}"
+        self.config["watchdog"] = "auto"
+        return table
+
+    def kill_agent(self):
+        """Kill this spool's supervisor and agent, as a logout sweep would,
+        leaving the jobs - each in a session of its own - alone."""
+        listing = subprocess.run(["ps", "-ax", "-o", "pid=,command="], capture_output=True,
+                                 text=True).stdout
+        for line in listing.splitlines():
+            pid, _, command = line.strip().partition(" ")
+            if str(self.spool) in command and ("supervisor.sh" in command or "agent.py" in command):
+                try:
+                    os.kill(int(pid), signal.SIGKILL)
+                except OSError:
+                    pass
 
     def shell(self, command, timeout=60):
         result = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True,
@@ -405,6 +442,78 @@ def test_cpu_jobs_wait_for_a_slot_highest_priority_first(node, tmp_path):
 
 
 # --- staying alive, and handing over -------------------------------------------------
+
+def test_cron_watches_over_the_agent_while_there_is_work(node, tmp_path):
+    table = node.fake_cron(tmp_path, existing=["0 3 * * * backup.sh"])
+    gate = tmp_path / "gate"
+    node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done")])
+    wait_for(lambda: node.state().get("watchdog") == "installed")
+    lines = table.read_text().splitlines()
+    assert lines[0] == "0 3 * * * backup.sh"
+    assert len(lines) == 2 and f"{node.spool}/ensure.sh" in lines[1]
+    assert lines[1].endswith(f"# nvidb-watchdog:{QID}:{node.spool.name}")
+    gate.touch()
+    wait_for(lambda: "exiting" in node.log(), message="the agent to exit when idle")
+    assert table.read_text().splitlines() == ["0 3 * * * backup.sh"]
+
+
+def test_a_user_without_a_crontab_is_left_without_one(node, tmp_path):
+    table = node.fake_cron(tmp_path)
+    node.sync([node.spec(1, "true")])
+    wait_for(lambda: table.exists(), message="the watchdog to be installed")
+    wait_for(lambda: "exiting" in node.log(), message="the agent to exit when idle")
+    assert not table.exists()
+
+
+def test_no_watchdog_when_switched_off(node, tmp_path):
+    table = node.fake_cron(tmp_path)
+    node.config["watchdog"] = "none"
+    node.sync([node.spec(1, "true")])
+    wait_for(lambda: node.exit_code(1) == 0)
+    assert node.state().get("watchdog") == "off" and not table.exists()
+
+
+def test_a_stop_takes_the_watchdog_off_cron(node, tmp_path):
+    table = node.fake_cron(tmp_path, existing=["0 3 * * * backup.sh"])
+    gate = tmp_path / "gate"
+    node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done")])
+    wait_for(lambda: node.state().get("watchdog") == "installed")
+    node.kill_agent()  # no agent left to clean up after itself
+    stop = node.shell(node_agent.build_stop_command(
+        node_name="test", spool_root=str(node.spool_root), queue_id=QID))
+    assert stop.returncode == 0, stop.stderr
+    assert table.read_text().splitlines() == ["0 3 * * * backup.sh"]
+    gate.touch()
+
+
+def test_the_watchdog_starts_an_agent_a_logout_swept_away(node, tmp_path):
+    gate = tmp_path / "gate"
+    node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done"),
+               node.spec(2, "echo after")])
+    wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    first = node.state()["pid"]
+    node.kill_agent()
+    # What cron runs every minute.
+    assert node.shell(f"/bin/sh {node.spool}/ensure.sh").returncode == 0
+    wait_for(lambda: node.state().get("pid") not in (None, first), timeout=30)
+    gate.touch()
+    wait_for(lambda: node.exit_code(2) == 0)
+
+
+def test_a_job_ending_wakes_an_agent_that_died_while_it_ran(node, tmp_path):
+    """No cron: the job's own EXIT trap starts the agent again."""
+    gate = tmp_path / "gate"
+    node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done"),
+               node.spec(2, "echo after")])
+    wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    node.kill_agent()
+    time.sleep(0.3)
+    assert node.exit_code(2) is None
+    gate.touch()
+    wait_for(lambda: node.exit_code(2) == 0, timeout=30,
+             message="the woken agent to start the next job")
+    assert node.log().count("adopted job 1") + node.log().count("job 1 finished") >= 1
+
 
 def test_a_killed_agent_is_restarted_and_adopts_the_running_job(node, tmp_path):
     gate = tmp_path / "gate"

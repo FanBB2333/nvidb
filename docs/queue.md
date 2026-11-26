@@ -623,7 +623,22 @@ ones it has started (`claimed/`), its `state.json` and `agent.log`. A job the
 agent has claimed is never handed over or started again, by it or by anyone:
 its run directory carries a `launch.claimed` marker before the job's script is
 written. The agent exits once it has nothing it could start for
-`lane_idle_exit` seconds, and the next sync that hands it work starts it again. A queue that launched jobs before queues had their own
+`lane_idle_exit` seconds, and the next sync that hands it work starts it again.
+
+Nothing it needs is root's. The agent runs in a session of its own under a
+small shell supervisor that restarts it if it dies, and every job runs in a
+session of its own too, so neither an SSH disconnect nor the agent being
+restarted or upgraded touches running work; a new agent adopts the jobs the
+previous one started. While it has work, the agent also keeps one line in the
+user's crontab (`node_watchdog: auto`, the default, wherever `crontab` works)
+that runs its `ensure.sh` every minute, which starts it again after a logout
+sweep (`KillUserProcesses=yes`) or a reboot; the line is tagged
+`# nvidb-watchdog:<queue id>:<node>`, the rest of the crontab is left as it
+was, and the line goes when the agent exits idle or is stopped. Set
+`node_watchdog: none` to keep cron out of it, or `cron` to have a node where
+crontab cannot be used reported as an error. Where there is no cron at all,
+as in many containers, a job the agent started runs `ensure.sh` as it ends,
+which starts the agent again if it died meanwhile. A queue that launched jobs before queues had their own
 directories keeps the flat `~/.nvidb/jobs/<id>/`, where its older processes
 still look.
 
