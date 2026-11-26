@@ -9,6 +9,7 @@ dist/
 
 # Local review notes, exports, and design drafts
 /.local-notes/
+/docs/proposals/node-roles.md
 /artifacts/
 /resources/branding/
 
