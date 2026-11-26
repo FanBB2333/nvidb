@@ -24,7 +24,7 @@ import re
 import shlex
 from typing import Optional, Sequence
 
-from .ledger import LEDGER_CORE
+from .ledger import ADMISSION_CORE, LEDGER_CORE
 
 # --- the node-side program -------------------------------------------------
 #
@@ -44,6 +44,7 @@ import subprocess
 import sys
 import time
 #@LEDGER_CORE@
+#@ADMISSION_CORE@
 
 SPOOL = sys.argv[1]
 LANE = sys.argv[2]
@@ -105,17 +106,9 @@ def pid_runs(pid, run_dir):
     """
     if not pid_alive(pid):
         return False
-    try:
-        result = subprocess.Popen(
-            # -ww: procps otherwise trims the line to $COLUMNS, pipe or not.
-            ["ps", "-ww", "-o", "command=", "-p", str(pid)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        out, _ = result.communicate()
-    except (OSError, ValueError):
-        return False
-    return os.path.join(run_dir, "run.sh") in out.decode("utf-8", "replace")
+    # -ww: procps otherwise trims the line to $COLUMNS, pipe or not.
+    out = bounded_output(["ps", "-ww", "-o", "command=", "-p", str(pid)])
+    return out is not None and os.path.join(run_dir, "run.sh") in out
 
 
 def manifest_owner(run_dir):
@@ -135,112 +128,13 @@ def process_group_alive(pgid):
     Zombies cannot do work and must not keep its capacity reserved forever.
     """
     output = subprocess.check_output(
-        ["ps", "-eo", "pgid=,stat="], stderr=subprocess.PIPE,
+        ["ps", "-eo", "pgid=,stat="], stderr=subprocess.PIPE, timeout=COMMAND_TIMEOUT,
     ).decode("utf-8", "replace")
     for line in output.splitlines():
         fields = line.split()
         if len(fields) == 2 and fields[0] == str(pgid) and not fields[1].startswith("Z"):
             return True
     return False
-
-
-def gpu_free_mb(indices):
-    """Free VRAM on the lane's cards, or None when nothing can say.
-
-    Used as a last gate before starting: the controller staged this job some
-    time ago, and the card may have filled with work nobody submitted through
-    the queue in between.
-    """
-    free = gpu_free_by_index(indices)
-    return min(free.values()) if free else None
-
-
-def gpu_free_by_index(indices):
-    """{index: free VRAM} for the lane's cards, or None when nothing can say."""
-    if not indices:
-        return None
-    try:
-        process = subprocess.Popen(
-            [
-                "nvidia-smi",
-                "--query-gpu=index,memory.free",
-                "--format=csv,noheader,nounits",
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        out, _ = process.communicate()
-        if process.returncode != 0:
-            return None
-    except (OSError, ValueError):
-        return None
-    free = {}
-    for line in out.decode("utf-8", "replace").splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) < 2:
-            continue
-        try:
-            free[int(parts[0])] = int(float(parts[1]))
-        except ValueError:
-            continue
-    if any(index not in free for index in indices):
-        return None
-    return dict((index, free[index]) for index in indices)
-
-
-def compute_usage():
-    """{(card index, pid): MiB} for each compute process NVML attributes."""
-    try:
-        cards = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
-            stderr=subprocess.STDOUT).decode("utf-8", "replace")
-        apps = subprocess.check_output(
-            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory",
-             "--format=csv,noheader,nounits"],
-            stderr=subprocess.STDOUT).decode("utf-8", "replace")
-    except (OSError, ValueError, subprocess.CalledProcessError):
-        return {}
-    by_uuid = {}
-    for line in cards.splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) == 2 and parts[0].isdigit():
-            by_uuid[parts[1]] = int(parts[0])
-    usage = {}
-    for line in apps.splitlines():
-        parts = [part.strip() for part in line.split(",")]
-        if len(parts) == 3 and parts[0] in by_uuid and parts[1].isdigit() and parts[2].isdigit():
-            key = (by_uuid[parts[0]], int(parts[1]))
-            usage[key] = usage.get(key, 0) + int(parts[2])
-    return usage
-
-
-def process_groups():
-    groups = {}
-    output = subprocess.check_output(["ps", "-eo", "pid=,pgid="]).decode("utf-8", "replace")
-    for line in output.splitlines():
-        parts = line.split()
-        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
-            groups[int(parts[0])] = int(parts[1])
-    return groups
-
-
-def pending_mb(reservations, indices):
-    """{index: MiB} other queues reserved on these cards and do not use yet.
-
-    A job grows into its reservation some time after it starts. Until it
-    does, the memory is promised but free in NVML's eyes; where NVML cannot
-    attribute a job's processes at all, its reservation counts whole.
-    """
-    usage = compute_usage()
-    groups = process_groups() if usage else {}
-    pending = dict((index, 0) for index in indices)
-    for entry in reservations:
-        pid, group = entry.get("pid"), entry.get("pgid")
-        for index in set(entry.get("gpu_ids") or []) & set(indices):
-            used = sum(mb for (card, process), mb in usage.items()
-                       if card == index and (process == pid or (group and groups.get(process) == group)))
-            pending[index] += max(0, int(entry.get("vram_mb") or 0) - used)
-    return pending
 
 
 class Job(object):
@@ -510,13 +404,9 @@ class Runner(object):
             if mode == "shared" and indices and needed <= 0:
                 return
             headroom = int(config.get("headroom_mb", head.get("headroom_mb", 0)))
-            if indices and (needed or mode):
-                free = gpu_free_mb(indices)
-                if (free is None and mode) or (free is not None and free < needed + headroom):
-                    # The card filled up with work this queue did not start.
-                    # Waiting is right: the lane's order is still the order.
-                    return
-            job = self.admit(head, indices, needed, mode, headroom)
+            # The card may have filled up with work since this job was
+            # staged. Waiting is right: the lane's order is still the order.
+            job = self.admit(head, indices, needed, mode, headroom, config)
             if job is None:
                 return
             try:
@@ -544,61 +434,56 @@ class Runner(object):
 
     # --- other queues --------------------------------------------------
 
-    def admit(self, head, indices, needed, mode, headroom):
-        """Claim the lane's next job if other queues leave it its cards.
+    def admit(self, head, indices, needed, mode, headroom, config):
+        """Claim the lane's next job if its cards can take it now.
 
-        Other queues using this node record their reservations in its ledger.
-        The check and this job's own record happen under the ledger's lock, so
-        no other queue can take the same card in between. A ledger that cannot
-        be used leaves the runner exactly as it was before ledgers existed.
+        Every queue using this node, this one included, records its
+        reservations in the node's ledger. The check and this job's own
+        record happen under the ledger's lock, so nothing else can take the
+        same card in between. A ledger that cannot be opened leaves the
+        driver's free memory as the only judge, as before ledgers existed.
         """
-        reservation = head.get("reservation")
-        if not reservation or not indices:
+        if not indices:
             return self.claim_next()
+        reservation = head.get("reservation") or {}
         try:
             lock = ledger_lock()
         except Exception as error:
-            log("node ledger unavailable (%s); starting without it" % error)
-            return self.claim_next()
+            log("node ledger unavailable (%s); judging by the driver alone" % error)
+            lock = None
         try:
-            try:
-                holder = self.held_by(reservation, indices, needed, mode, headroom)
-            except Exception as error:
-                log("node ledger unreadable (%s); starting without it" % error)
-                holder = None
-            if holder is not None:
-                if holder != self.waiting_for:
-                    log("job %s waits: GPU %s is reserved by %s" % (
-                        head.get("job_id"), ",".join(map(str, indices)), holder))
-                self.waiting_for = holder
+            entries = []
+            if lock is not None:
+                try:
+                    entries = [entry for entry in ledger_entries()
+                               if not ledger_same_attempt(reservation, entry)]
+                except Exception as error:
+                    self.wait(head, "the node ledger cannot be read (%s)" % error)
+                    return None
+            problem = admission_problem(
+                indices, needed, headroom, mode, entries,
+                head.get("queue_id") or reservation.get("queue_id"),
+                int(config.get("max_jobs_per_gpu") or 0))
+            if problem is not None:
+                self.wait(head, problem)
                 return None
             self.waiting_for = None
             job = self.claim_next()
-            if job is not None and job.spec.get("reservation"):
+            if job is not None and lock is not None and job.spec.get("reservation"):
                 try:
                     ledger_write(dict(job.spec["reservation"], run_dir=job.run_dir))
                 except Exception as error:
                     log("could not record job %s in the node ledger: %s" % (job.job_id, error))
             return job
         finally:
-            lock.close()
+            if lock is not None:
+                lock.close()
 
-    def held_by(self, reservation, indices, needed, mode, headroom):
-        """Which other queue's job keeps these cards from this one, or None."""
-        others = ledger_conflicts(reservation, ledger_entries())
-        if not others:
-            return None
-        names = ", ".join(sorted("%s:%s" % (entry.get("queue_host") or entry.get("queue_id"),
-                                            entry.get("job_id")) for entry in others))
-        if mode == "exclusive" or any(entry.get("mode") == "exclusive" for entry in others):
-            return names
-        free = gpu_free_by_index(indices)
-        if free is None:
-            return names
-        pending = pending_mb(others, indices)
-        if any(free[index] - pending.get(index, 0) < needed + headroom for index in indices):
-            return names
-        return None
+    def wait(self, head, reason):
+        """Say once, not once per poll, why the lane's next job waits."""
+        if reason != self.waiting_for:
+            log("job %s waits: %s" % (head.get("job_id"), reason))
+        self.waiting_for = reason
 
     def publish(self):
         write_atomic(
@@ -686,6 +571,7 @@ if __name__ == "__main__":
 
 # One copy of the ledger code, shipped inside the runner like everything else.
 RUNNER_SCRIPT = RUNNER_SCRIPT.replace("#@LEDGER_CORE@\n", LEDGER_CORE, 1)
+RUNNER_SCRIPT = RUNNER_SCRIPT.replace("#@ADMISSION_CORE@\n", ADMISSION_CORE, 1)
 
 RUNNER_VERSION = hashlib.sha256(RUNNER_SCRIPT.encode("utf-8")).hexdigest()[:12]
 

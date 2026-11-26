@@ -376,6 +376,88 @@ def test_a_claim_is_refused_when_another_queue_took_the_card_unseen(tmp_path):
                      "lock"]
 
 
+@posix_only
+def test_a_claim_is_refused_when_this_queues_own_agent_took_the_card_unseen(tmp_path):
+    """The node agent starts jobs while the controller plans; a placement
+    planned before one of them reserved the card is planned again."""
+    home = tmp_path / "home"
+    agent_job = _entry(queue_id="fedcba987654", job_id=1, run_dir=str(tmp_path / "jobs" / "1"))
+    _node_shell(ledger_mod.claim_command(agent_job, []), home)
+    # Replaying a launch never collides with the attempt's own reservation.
+    assert "NVIDB_BUSY" not in _node_shell(ledger_mod.claim_command(agent_job, []), home).stdout
+
+    pool_job = _entry(queue_id="fedcba987654", job_id=2, run_dir=str(tmp_path / "jobs" / "2"))
+    assert "NVIDB_BUSY=1" in _node_shell(ledger_mod.claim_command(pool_job, []), home).stdout
+    seen = [ledger_mod.entry_name("fedcba987654", 1, 1)]
+    assert "NVIDB_BUSY" not in _node_shell(ledger_mod.claim_command(pool_job, seen), home).stdout
+
+
+def _admission(snapshot, groups=None):
+    """The node-side admission code, with the driver and ps answers given."""
+    ns = {"__name__": "admission"}
+    exec(ledger_mod.LEDGER_CORE + ledger_mod.ADMISSION_CORE, ns)
+    ns["gpu_snapshot"] = lambda: snapshot
+    ns["process_group_table"] = lambda: dict(groups or {})
+    return ns["admission_problem"]
+
+
+def _live(entry, pid=None, pgid=None):
+    return dict(entry, name=ledger_mod.entry_name(entry["queue_id"], entry["job_id"], 1),
+                pid=pid, pgid=pgid)
+
+
+def test_admission_counts_what_this_queues_own_jobs_have_not_allocated_yet():
+    """A job this queue launched a moment ago is promised memory the driver
+    still reports free; another start on the card must not take it."""
+    card = {0: {"total": 32768, "used": 2768, "free": 30000}}
+    fresh = _live(_entry(queue_id="fedcba987654", job_id=3, vram_mb=20000), pid=7, pgid=7)
+    admit = _admission((card, {(0, 7): 5000}), groups={7: 7})
+    entries = [fresh]
+    # 30000 free, of which 15000 is still promised to job 3.
+    assert admit([0], 14000, 512, "shared", entries, "fedcba987654", 4) is None
+    problem = admit([0], 15000, 512, "shared", entries, "fedcba987654", 4)
+    assert problem == "GPU 0 has 15000 MiB to give, the job needs 15512"
+    # Without the ledger, the driver alone would have said 30000 was free.
+    assert admit([0], 15000, 512, "shared", [], "fedcba987654", 4) is None
+
+
+def test_admission_charges_reservations_whole_where_the_driver_names_no_memory():
+    """WSL: memory is in use, but no process is said to hold any of it."""
+    card = {0: {"total": 24576, "used": 10000, "free": 14576}}
+    held = _live(_entry(queue_id="0123456789ab", vram_mb=20000))
+    admit = _admission((card, {(0, 7): 0}))
+    # 24576 total less the larger of what is in use and what is reserved.
+    assert admit([0], 4000, 512, "shared", [held], "fedcba987654", 4) is None
+    problem = admit([0], 5000, 512, "shared", [held], "fedcba987654", 4)
+    assert problem == "GPU 0 has 4576 MiB to give, the job needs 5512"
+
+
+def test_admission_keeps_an_exclusive_card_to_one_job_of_any_queue():
+    card = {0: {"total": 24576, "used": 0, "free": 24576}}
+    ours = _live(_entry(queue_id="fedcba987654", job_id=3, vram_mb=0, mode="exclusive"))
+    admit = _admission((card, {}))
+    assert admit([0], 0, 512, "exclusive", [ours], "fedcba987654", 1) == \
+        "GPU 0 is reserved by lab9:3"
+    assert admit([0], 0, 512, "exclusive", [], "fedcba987654", 1) is None
+    # A process the driver lists without memory figures still occupies the card.
+    busy = _admission((card, {(0, 99): 0}))
+    assert busy([0], 0, 512, "exclusive", [], "fedcba987654", 1) == \
+        "GPU 0 runs processes this queue did not start"
+
+
+def test_admission_limits_this_queues_jobs_per_card_and_waits_when_blind():
+    card = {0: {"total": 73415, "used": 0, "free": 73415}}
+    ours = [_live(_entry(queue_id="fedcba987654", job_id=n, vram_mb=1024)) for n in (3, 4)]
+    admit = _admission((card, {}))
+    assert admit([0], 1024, 512, "shared", ours, "fedcba987654", 2) == \
+        "GPU 0 already runs 2 of this queue's jobs"
+    assert admit([0], 1024, 512, "shared", ours, "fedcba987654", 3) is None
+    no_driver = _admission(None)
+    assert no_driver([0], 1024, 512, "shared", [], "fedcba987654", 4) == "GPU memory cannot be read"
+    # A spec that names neither a mode nor an estimate starts as it always did.
+    assert no_driver([0], 0, 512, None, [], "fedcba987654", 4) is None
+
+
 def test_a_node_without_a_ledger_gets_none_from_being_read(tmp_path):
     read = _node_shell(ledger_mod.read_command(), tmp_path)
     assert read.stdout.strip() == ledger_mod.LEDGER_MARKER
@@ -481,6 +563,28 @@ def test_a_card_taken_since_the_probe_is_retried_not_reported(shared, cluster):
     assert dbm.get_job(shared.conn, job_id).state == "running"
 
 
+def test_a_card_this_queues_agent_took_since_the_probe_is_retried(shared, cluster):
+    shared.tick(force=True)
+    cluster["box"].ledger_late.append(_held(_entry(queue_id=shared.queue_id, job_id=99,
+                                                   vram_mb=1024)))
+    job_id = shared.submit("mine", node="box", vram="1G")
+    summary = shared.tick(force=True)
+    assert dbm.get_job(shared.conn, job_id).state == "pending"
+    assert summary.get("busy") and not summary["errors"]
+
+
+def test_a_pass_plans_around_the_reservations_it_just_made(shared, cluster):
+    """Two jobs placed on one card in one pass: the second launch is checked
+    against everything the pass knew of, including the first launch."""
+    shared.tick(force=True)
+    first = shared.submit("first", node="box", vram="1G")
+    second = shared.submit("second", node="box", vram="1G")
+    shared.tick(force=True)
+    assert [dbm.get_job(shared.conn, job).state for job in (first, second)] == ["running"] * 2
+    assert {ledger_mod.entry_name(shared.queue_id, job, 1) for job in (first, second)} <= set(
+        shared._ledger_seen["box"])
+
+
 def test_a_lane_spec_carries_its_reservation(scheduler, cluster, monkeypatch):
     runner = cluster.backends["box"].runner
     staged = []
@@ -504,7 +608,10 @@ def test_a_lane_spec_carries_its_reservation(scheduler, cluster, monkeypatch):
 # --- the lane runner waits for another queue's card ---------------------------------------
 
 @posix_only
-def test_the_runner_waits_while_another_queue_holds_its_card(tmp_path):
+@pytest.mark.parametrize("holder_queue", ["0123456789ab", "fedcba987654"])
+def test_the_runner_waits_while_another_queue_holds_its_card(tmp_path, holder_queue):
+    """Whoever holds the card - another queue, or this queue's own job that
+    the controller launched beside the lane."""
     import base64
 
     home = tmp_path / "home"
@@ -519,7 +626,8 @@ def test_the_runner_waits_while_another_queue_holds_its_card(tmp_path):
     try:
         (theirs / "pid").write_text(str(other.pid))
         _node_shell(ledger_mod.claim_command(
-            _entry(run_dir=str(theirs), vram_mb=0, mode="exclusive"), []), home)
+            _entry(queue_id=holder_queue, run_dir=str(theirs), vram_mb=0, mode="exclusive"),
+            []), home)
         script = build_run_script(job_id=5, job_name="mine", command="echo ran",
                                   run_dir=run_dir, workdir=None, gpu_ids=[0])
         reservation = _entry(queue_id="fedcba987654", job_id=5, run_dir=run_dir, vram_mb=0)

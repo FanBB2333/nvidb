@@ -52,7 +52,7 @@ def ledger_lock():
 
 def ledger_processes():
     """{pid: command line} for every process on the node, from one listing."""
-    output = subprocess.check_output(["ps", "-ww", "-eo", "pid=,args="])
+    output = subprocess.check_output(["ps", "-ww", "-eo", "pid=,args="], timeout=10)
     table = {}
     for line in output.decode("utf-8", "replace").splitlines():
         fields = line.strip().split(None, 1)
@@ -152,6 +152,169 @@ def ledger_conflicts(entry, others):
     return [other for other in others
             if other.get("queue_id") != entry.get("queue_id")
             and cards & set(other.get("gpu_ids") or [])]
+
+
+def ledger_same_attempt(entry, other):
+    """Whether two reservations are the same attempt of the same job."""
+    return all(entry.get(key) == other.get(key) for key in ("queue_id", "job_id", "attempt"))
+
+
+def ledger_overlaps(entry, others):
+    """Every reservation, this queue's included, on a card this one wants,
+    other than this attempt's own."""
+    cards = set(entry.get("gpu_ids") or [])
+    return [other for other in others
+            if not ledger_same_attempt(entry, other)
+            and cards & set(other.get("gpu_ids") or [])]
+'''
+
+# Shared by the node-side programs that decide, on the node and with no
+# controller, whether a job may start on its cards now. Appended after
+# LEDGER_CORE, whose ledger it reads.
+ADMISSION_CORE = r'''
+# Every call into the driver or the process table is bounded: a wedged
+# driver must stall one decision, never the loop that enforces timeouts.
+COMMAND_TIMEOUT = 10.0
+
+
+def bounded_output(argv, timeout=COMMAND_TIMEOUT):
+    """A command's output, or None when it fails or does not answer in time."""
+    try:
+        process = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    except (OSError, ValueError):
+        return None
+    try:
+        out, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.communicate(timeout=1)
+        except Exception:
+            pass
+        return None
+    if process.returncode != 0:
+        return None
+    return out.decode("utf-8", "replace")
+
+
+def gpu_snapshot():
+    """({index: {total, used, free}}, {(index, pid): MiB}), or None.
+
+    None means the driver could not say how much memory is free. Processes
+    whose memory the driver does not report (WSL) are simply absent from the
+    second map.
+    """
+    cards_out = bounded_output([
+        "nvidia-smi", "--query-gpu=index,uuid,memory.total,memory.used,memory.free",
+        "--format=csv,noheader,nounits"])
+    if cards_out is None:
+        return None
+    cards, by_uuid = {}, {}
+    for line in cards_out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) < 5 or not parts[0].isdigit():
+            continue
+        try:
+            total, used, free = (int(float(value)) for value in parts[2:5])
+        except ValueError:
+            continue
+        cards[int(parts[0])] = {"total": total, "used": used, "free": free}
+        by_uuid[parts[1]] = int(parts[0])
+    usage = {}
+    apps_out = bounded_output([
+        "nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory",
+        "--format=csv,noheader,nounits"]) or ""
+    for line in apps_out.splitlines():
+        parts = [part.strip() for part in line.split(",")]
+        if len(parts) == 3 and parts[0] in by_uuid and parts[1].isdigit():
+            # A process whose memory the driver does not report still counts
+            # as present on its card, with nothing attributed to it.
+            key = (by_uuid[parts[0]], int(parts[1]))
+            usage[key] = usage.get(key, 0) + (int(parts[2]) if parts[2].isdigit() else 0)
+    return cards, usage
+
+
+def process_group_table():
+    """{pid: pgid} for every process on the node, or {} when ps cannot say."""
+    groups = {}
+    for line in (bounded_output(["ps", "-eo", "pid=,pgid="]) or "").splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            groups[int(parts[0])] = int(parts[1])
+    return groups
+
+
+def entry_label(entry):
+    return "%s:%s" % (entry.get("queue_host") or entry.get("queue_id"), entry.get("job_id"))
+
+
+def unallocated_mb(entries, index, usage, groups):
+    """MiB the reservations on card `index` promised and do not use yet.
+
+    A job grows into its reservation some time after it starts. Until then
+    the memory is promised but still free in the driver's eyes.
+    """
+    pending = 0
+    for entry in entries:
+        if index not in (entry.get("gpu_ids") or []):
+            continue
+        pid, group = entry.get("pid"), entry.get("pgid")
+        used = sum(mb for (card, process), mb in usage.items()
+                   if card == index and (process == pid or (group and groups.get(process) == group)))
+        pending += max(0, int(entry.get("vram_mb") or 0) - used)
+    return pending
+
+
+def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jobs):
+    """Why a job asking `needed` MiB on each card in `indices` cannot start
+    now, or None when it can.
+
+    `entries` are the live reservations on the node, every queue's and this
+    one's alike, without the job's own. A card is never handed out twice:
+    in exclusive mode it must be free of reservations and processes, and in
+    shared mode it must hold what the job asks for after everything already
+    promised there, whether or not those jobs have allocated it yet.
+    """
+    on_card = dict((index, [entry for entry in entries
+                            if index in (entry.get("gpu_ids") or [])]) for index in indices)
+    for index in indices:
+        holders = on_card[index]
+        if holders and (mode == "exclusive"
+                        or any(entry.get("mode") == "exclusive" for entry in holders)):
+            return "GPU %d is reserved by %s" % (
+                index, ", ".join(sorted(entry_label(entry) for entry in holders)))
+        ours = [entry for entry in holders if entry.get("queue_id") == queue_id]
+        if mode == "shared" and max_jobs and len(ours) >= max_jobs:
+            return "GPU %d already runs %d of this queue's jobs" % (index, len(ours))
+    if not mode and not needed:
+        # A spec from a controller that sent neither: nothing to measure.
+        return None
+    snapshot = gpu_snapshot()
+    if snapshot is None or any(index not in snapshot[0] for index in indices):
+        # Unknown is not free. Only a spec that named no mode starts anyway,
+        # as it always did.
+        return "GPU memory cannot be read" if mode else None
+    cards, usage = snapshot
+    if mode == "exclusive":
+        for index in indices:
+            if any(card == index for card, _pid in usage):
+                return "GPU %d runs processes this queue did not start" % index
+        return None
+    groups = process_group_table() if usage else {}
+    for index in indices:
+        card = cards[index]
+        held = on_card[index]
+        attributed = sum(mb for (card_index, _pid), mb in usage.items() if card_index == index)
+        if card["used"] > 0 and attributed == 0 and held:
+            # The driver names no memory per process (WSL), so how much of a
+            # reservation is already in use cannot be told: charge it whole.
+            reserved = sum(int(entry.get("vram_mb") or 0) for entry in held)
+            free = card["total"] - max(card["used"], reserved)
+        else:
+            free = card["free"] - unallocated_mb(held, index, usage, groups)
+        if free < needed + headroom:
+            return "GPU %d has %d MiB to give, the job needs %d" % (index, free, needed + headroom)
+    return None
 '''
 
 # Prints every reservation that still holds, one JSON object per line. A node
@@ -167,16 +330,17 @@ if os.path.isdir(LEDGER):
         lock.close()
 '''
 
-# Writes one reservation unless another queue reserved one of its cards since
-# the caller last read the ledger: the caller's placement was then planned
-# without it, and has to be planned again.
+# Writes one reservation unless one of its cards was reserved since the caller
+# last read the ledger - by another queue, or by this queue's own node agent:
+# the caller's placement was then planned without it, and has to be planned
+# again.
 _CLAIM_PROGRAM = LEDGER_CORE + r'''
 import base64, sys
 entry = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 seen = set(json.loads(base64.b64decode(sys.argv[2]).decode("utf-8")))
 lock = ledger_lock()
 try:
-    if any(other["name"] not in seen for other in ledger_conflicts(entry, ledger_entries())):
+    if any(other["name"] not in seen for other in ledger_overlaps(entry, ledger_entries())):
         sys.stdout.write("NVIDB_BUSY=1\n")
     else:
         ledger_write(entry)
@@ -240,6 +404,11 @@ def build_entry(
         "mode": mode,
         "kind": kind,
     }
+
+
+def entry_name(queue_id: str, job_id: int, attempt: int) -> str:
+    """The file a node's ledger keeps one attempt's reservation in."""
+    return "%s-%d-%d.json" % (queue_id, int(job_id), int(attempt))
 
 
 def parse_entries(lines: Iterable[str]) -> List[Dict]:

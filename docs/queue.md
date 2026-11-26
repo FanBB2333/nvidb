@@ -735,11 +735,19 @@ also recorded on its node, in `~/.nvidb/ledger/`, whichever queue made it.
   exclusive mode. `queue nodes --procs` names such a process
   `queue <host>:<id>`.
 - A launch is checked against the ledger, under a node-wide lock, just before
-  it starts. If another queue reserved one of its cards after the probe that
-  planned it, the launch is refused as busy and planned again on the next pass.
-  That is not a failure and raises no alert.
-- A lane runner waits while another queue's reservation leaves its card no
-  room, and records its own job in the ledger as it starts it.
+  it starts. If one of its cards was reserved after the probe that planned it —
+  by another queue, or by a job this queue's runner started on the node — the
+  launch is refused as busy and planned again on the next pass. That is not a
+  failure and raises no alert.
+- A lane runner decides on the node whether its next job may start, from the
+  ledger and the driver, and records the job in the ledger as it starts it.
+  Every reservation on the card counts, this queue's own included: in
+  exclusive mode a reserved card or one with compute processes is taken; in
+  shared mode the card must hold the job after the memory each reservation
+  promised and does not use yet (in full where the driver names no memory per
+  process, as on WSL). Every call into `nvidia-smi` or `ps` there gives up
+  after ten seconds, so a wedged driver delays a start rather than stalling the
+  runner.
 - An entry holds while its job runs or is still being launched. Nothing has to
   remove it: whoever reads the ledger next drops the entries whose jobs ended.
 

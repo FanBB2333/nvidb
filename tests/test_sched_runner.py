@@ -27,6 +27,15 @@ from nvidb.sched.scheduler import Scheduler, TICK_LOCK, UNSTAGED_CANCEL_OWNER
 
 # --- the shipped program ---------------------------------------------------
 
+@pytest.fixture(autouse=True)
+def node_home(tmp_path, monkeypatch):
+    """The runner keeps the node's ledger under $HOME; never the developer's."""
+    home = tmp_path / "node-home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
 @pytest.fixture
 def spool(tmp_path):
     path = tmp_path / "lane-spool"

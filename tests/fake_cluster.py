@@ -271,10 +271,14 @@ class FakeExecutor:
             return LaunchResult(pid=existing["pid"], pgid=existing["pgid"],
                                 run_dir=run_dir, adopted=True)
         if reservation:
+            # As the node's claim does: any reservation on these cards that
+            # the placement was not planned around, whichever queue made it.
             cards = set(reservation["gpu_ids"])
             for entry in self.node.ledger + self.node.ledger_late:
-                if (entry["queue_id"] != reservation["queue_id"]
-                        and cards & set(entry["gpu_ids"]) and entry["name"] not in seen):
+                same_attempt = all(entry.get(key) == reservation.get(key)
+                                   for key in ("queue_id", "job_id", "attempt"))
+                if (not same_attempt and cards & set(entry["gpu_ids"])
+                        and entry["name"] not in seen):
                     raise LaunchBusy(f"{self.node.name}: GPU taken by another queue's job")
             self.node.reservations.append(dict(reservation, run_dir=run_dir))
         pid = self.node._allocate_pid()

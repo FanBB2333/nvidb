@@ -1721,9 +1721,10 @@ class Scheduler:
             timeout=float(self.settings["probe_timeout"]),
             ledger=True,
         )
-        self._ledger_seen[node.name] = [
-            entry["name"] for entry in ledger_mod.others(probe.ledger, self.queue_id)
-        ]
+        # Every reservation the placements below are planned around, this
+        # queue's own included: a card its node agent took since then has to
+        # be planned again, like one another queue took.
+        self._ledger_seen[node.name] = [entry["name"] for entry in probe.ledger]
         for job in running:
             observed = probe.jobs.get(job.id)
             if observed is not None:
@@ -3686,6 +3687,10 @@ class Scheduler:
             self._report_launch_failure(job, [(node.name, str(error))], summary)
 
     def _start_reserved_job(self, node: Node, backend: NodeBackend, job: Job) -> None:
+        reservation = self._reservation(
+            job, gpu_ids=job.gpu_ids, attempt=job.attempt,
+            mode=job.allocation_mode, kind="pool",
+        )
         launched = backend.executor.launch(
             job_id=job.id,
             job_name=job.name,
@@ -3701,12 +3706,14 @@ class Scheduler:
                 job, node=node.name, gpu_ids=job.gpu_ids,
                 attempt=job.attempt, allocation_mode=job.allocation_mode,
             ),
-            reservation=self._reservation(
-                job, gpu_ids=job.gpu_ids, attempt=job.attempt,
-                mode=job.allocation_mode, kind="pool",
-            ),
+            reservation=reservation,
             seen=self._ledger_seen.get(node.name, ()),
         )
+        if reservation:
+            # Planned for in this pass, so the next launch here is not
+            # refused because of it.
+            self._ledger_seen.setdefault(node.name, []).append(
+                ledger_mod.entry_name(self.queue_id, job.id, job.attempt))
         if launched.pid is None:
             dbm.update_job(self.conn, job.id,
                            last_error="launch claimed on node; waiting for its pid or exit status")

@@ -248,12 +248,16 @@ def test_real_runner_requires_known_memory_headroom_and_positive_estimate(tmp_pa
     monkeypatch.setattr(sys, "argv", ["runner", str(tmp_path), "box:0", "marker", "test", "1", "1"])
     ns = {"__name__": "test_runner"}
     exec(runner_agent.RUNNER_SCRIPT, ns)
+    ns["LEDGER"] = str(tmp_path / "ledger")
     ns["read_json"] = lambda *args: {"gpu_mode": "shared", "concurrency": 1, "headroom_mb": 512}
-    ns["gpu_free_mb"] = lambda indices: free
+    ns["gpu_snapshot"] = lambda: None if free is None else (
+        {0: {"total": 24576, "used": 24576 - free, "free": free}}, {})
     instance = ns["Runner"]()
     spec = {"gpu_ids": [0], "gpu_mode": "shared", "vram_mb": needed}
     instance.pending_specs = lambda: [("job.json", spec)]
     class Job:
+        spec = {}
+
         def start(self):
             pass
     instance.claim_next = lambda: Job()
