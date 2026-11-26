@@ -90,10 +90,13 @@ def log(message):
     sys.stderr.flush()
 
 
+# Files are bytes on disk and UTF-8 text here, whatever the locale (cron's
+# is C): a text-mode read would also turn a script's carriage returns into
+# newlines, and its digest would never match the one it was sent with.
 def write_atomic(path, text, mode=None):
     temporary = path + ".tmp-%d" % os.getpid()
-    with open(temporary, "w") as handle:
-        handle.write(text)
+    with open(temporary, "wb") as handle:
+        handle.write(text.encode("utf-8"))
     if mode is not None:
         os.chmod(temporary, mode)
     os.rename(temporary, path)
@@ -101,16 +104,16 @@ def write_atomic(path, text, mode=None):
 
 def read_json(path, default=None):
     try:
-        with open(path) as handle:
-            return json.load(handle)
+        with open(path, "rb") as handle:
+            return json.loads(handle.read().decode("utf-8"))
     except (IOError, OSError, ValueError):
         return default
 
 
 def read_text(path):
     try:
-        with open(path) as handle:
-            return handle.read()
+        with open(path, "rb") as handle:
+            return handle.read().decode("utf-8")
     except (IOError, OSError, UnicodeDecodeError):
         return None
 
@@ -387,8 +390,9 @@ class Job(object):
         except OSError:
             pass
         try:
-            with open(os.path.join(self.run_dir, "stderr.log"), "a") as handle:
-                handle.write("nvidb node agent could not start this job: %s\n" % reason)
+            with open(os.path.join(self.run_dir, "stderr.log"), "ab") as handle:
+                handle.write(("nvidb node agent could not start this job: %s\n"
+                              % reason).encode("utf-8"))
             path = os.path.join(self.run_dir, "exit_code")
             if not os.path.exists(path):
                 write_atomic(path, "%d %d" % (START_FAILED, int(time.time())))
@@ -409,6 +413,7 @@ class Agent(object):
     def __init__(self):
         self.lock = None
         self.watchdog = "off"
+        self.probe = {}
         self.current = []
         self.finished = []
         self.idle_since = time.time()
@@ -650,7 +655,36 @@ class Agent(object):
             out.append(spec)
         return out
 
+    def probed(self, name, read):
+        """What the driver or the process table said during this poll: read
+        once, and again after each start, rather than once per waiting job."""
+        if name not in self.probe:
+            self.probe[name] = read()
+        return self.probe[name]
+
+    def own_reservations(self, config):
+        """This agent's running GPU jobs as reservations, so that a card is
+        never handed out twice even when the node ledger did not record one
+        of them (its write failed, or it cannot be used at all)."""
+        out = []
+        for job in self.current:
+            if not job.gpu_ids:
+                continue
+            spec = job.spec
+            entry = dict(spec.get("reservation") or {})
+            entry.update({
+                "queue_id": entry.get("queue_id") or config.get("queue_id"),
+                "job_id": spec.get("job_id"), "attempt": spec.get("attempt"),
+                "vram_mb": int(entry.get("vram_mb") or spec.get("vram_mb") or 0),
+                "mode": entry.get("mode") or spec.get("gpu_mode") or config.get("gpu_mode"),
+                "gpu_ids": list(job.gpu_ids), "run_dir": spec.get("run_dir"),
+                "pid": job.pid, "pgid": job.pid,
+            })
+            out.append(entry)
+        return out
+
     def dispatch(self, config, queue):
+        self.probe = {}
         deps = queue.get("deps") or {}
         specs = self.untaken(queue)
         self.queued = [spec.get("job_id") for spec in specs]
@@ -734,8 +768,11 @@ class Agent(object):
             return "blocked"
         if gpus <= 0:
             limit = int(config.get("max_cpu_jobs_per_node") or 0)
-            busy = len([job for job in self.current if int(job.spec.get("gpus") or 0) <= 0])
-            busy += int(config.get("cpu_jobs_elsewhere") or 0)
+            own = [job for job in self.current if int(job.spec.get("gpus") or 0) <= 0]
+            mine = set(job.spec.get("run_dir") for job in own)
+            # The queue's CPU jobs here that this agent did not start itself.
+            busy = len(own) + len([run_dir for run_dir in config.get("cpu_runs") or []
+                                   if run_dir not in mine])
             if limit > 0 and busy >= limit:
                 self.wait(spec, "all %d CPU slots of this node are taken" % limit)
                 return "blocked"
@@ -757,16 +794,26 @@ class Agent(object):
                     except Exception as error:
                         self.wait(spec, "the node ledger cannot be read (%s)" % error)
                         return "blocked"
+                known = set(entry.get("run_dir") for entry in entries)
+                entries += [entry for entry in self.own_reservations(config)
+                            if entry.get("run_dir") not in known]
                 headroom = int(config.get("headroom_mb") or 0)
                 max_jobs = int(config.get("max_jobs_per_gpu") or 0)
+                snapshot = groups = None
+                if mode or needed:
+                    snapshot = self.probed("gpus", lambda: gpu_snapshot() or False)
+                    groups = (self.probed("groups", process_group_table)
+                              if snapshot and snapshot[1] else {})
                 if dynamic:
                     indices, problem = choose_cards(
                         [int(index) for index in spec["gpu_choices"]], gpus, needed, headroom,
                         mode, entries, config.get("queue_id"), max_jobs,
-                        spread=config.get("placement") != "pack")
+                        spread=config.get("placement") != "pack", snapshot=snapshot,
+                        groups=groups)
                 else:
                     problem = admission_problem(indices, needed, headroom, mode, entries,
-                                                config.get("queue_id"), max_jobs)
+                                                config.get("queue_id"), max_jobs,
+                                                snapshot=snapshot, groups=groups)
                 if problem is not None:
                     self.wait(spec, problem)
                     return "blocked"
@@ -776,6 +823,7 @@ class Agent(object):
             except (IOError, OSError) as error:
                 self.wait(spec, "its claim cannot be recorded (%s)" % error)
                 return "blocked"
+            self.probe = {}  # what this start takes is not in the driver's view yet
             if lock is not None and reservation:
                 try:
                     ledger_write(dict(reservation, gpu_ids=indices, run_dir=run_dir))
@@ -1084,16 +1132,16 @@ FENCE = payload["fence"]
 
 def read_json(path):
     try:
-        with open(path) as handle:
-            return json.load(handle)
+        with open(path, "rb") as handle:
+            return json.loads(handle.read().decode("utf-8"))
     except (IOError, OSError, ValueError):
         return None
 
 
 def write_atomic(path, text, mode=None):
     temporary = path + ".tmp-%d" % os.getpid()
-    with open(temporary, "w") as handle:
-        handle.write(text)
+    with open(temporary, "wb") as handle:
+        handle.write(text.encode("utf-8"))
     if mode is not None:
         os.chmod(temporary, mode)
     os.replace(temporary, path)
@@ -1201,17 +1249,8 @@ for legacy in payload.get("legacy") or []:
     if migrate(legacy):
         report["migrated"].append(legacy["lane"])
 
-with open(os.path.join(d, "spool.lock"), "a") as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
-    claimed = {}
-    for name in os.listdir(os.path.join(d, "claimed")):
-        if not name.endswith(".json"):
-            continue
-        record = read_json(os.path.join(d, "claimed", name))
-        if not isinstance(record, dict):
-            raise SystemExit("cannot safely read claimed job %s" % name)
-        spec = record.get("spec") if isinstance(record.get("spec"), dict) else record
-        claimed[name[:-5]] = spec.get("run_dir")
+def apply(claimed):
+    """Write the queue the controller sent, under the spool lock."""
     specs = []
     for spec in payload["specs"]:
         key = "%d-%d" % (int(spec["job_id"]), int(spec["attempt"]))
@@ -1227,9 +1266,9 @@ with open(os.path.join(d, "spool.lock"), "a") as lock:
             write_atomic(path, body)
         else:
             try:
-                with open(path) as handle:
-                    present = hashlib.sha256(handle.read().encode("utf-8")).hexdigest()
-            except (IOError, OSError, UnicodeDecodeError):
+                with open(path, "rb") as handle:
+                    present = hashlib.sha256(handle.read()).hexdigest()
+            except (IOError, OSError):
                 present = None
             if present != spec["script_sha256"]:
                 report["missing"].append(key)
@@ -1251,6 +1290,28 @@ with open(os.path.join(d, "spool.lock"), "a") as lock:
     # Jobs start in the environment the queue host's commands get here, even
     # when the agent itself was started some other way.
     write_atomic(os.path.join(d, "env.json"), json.dumps(dict(os.environ)), 0o600)
+
+
+with open(os.path.join(d, "spool.lock"), "a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    claimed = {}
+    for name in os.listdir(os.path.join(d, "claimed")):
+        if not name.endswith(".json"):
+            continue
+        record = read_json(os.path.join(d, "claimed", name))
+        if not isinstance(record, dict):
+            raise SystemExit("cannot safely read claimed job %s" % name)
+        spec = record.get("spec") if isinstance(record.get("spec"), dict) else record
+        claimed[name[:-5]] = spec.get("run_dir")
+    refused = sorted(key for key, run_dir in (payload.get("require") or {}).items()
+                     if key in claimed or taken(run_dir))
+    if refused:
+        # A change to jobs one of which started a moment ago applies whole or
+        # not at all: the spool stays exactly as it was.
+        report["refused"] = refused
+        report["taken"] = list(refused)
+    else:
+        apply(claimed)
 sys.stdout.write("%s %s\n" % (payload["marker"], json.dumps(report)))
 '''
 
@@ -1267,6 +1328,7 @@ def build_sync_command(
     want_agent: bool,
     legacy: Sequence[dict] = (),
     check: Optional[Dict[str, str]] = None,
+    require: Optional[Dict[str, str]] = None,
     python_exe: str = "python3",
     quiesce_timeout: float = 15.0,
 ) -> str:
@@ -1275,7 +1337,7 @@ def build_sync_command(
     payload = json.dumps({
         "queue_id": queue_id, "marker": SYNC_MARKER, "fence": LEGACY_FENCE,
         "specs": list(specs), "deps": deps, "scripts": scripts, "config": config,
-        "legacy": list(legacy), "check": dict(check or {}),
+        "legacy": list(legacy), "check": dict(check or {}), "require": dict(require or {}),
         "quiesce_timeout": float(quiesce_timeout),
     })
     lines = [

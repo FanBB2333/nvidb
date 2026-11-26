@@ -447,12 +447,19 @@ class FakeNodeAgent:
     def _taken(self, run_dir) -> bool:
         return any(record["run_dir"] == run_dir for record in self.node.jobs.values())
 
-    def sync(self, specs, deps, scripts, config, want_agent, check):
+    def sync(self, specs, deps, scripts, config, want_agent, check, require=None):
+        self.syncs.append(([spec["job_id"] for spec in specs], want_agent))
+        report = {"claimed": [], "kept": [], "missing": [], "migrated": [], "taken": []}
+        refused = sorted(key for key, run_dir in (require or {}).items()
+                         if key in self.claimed or self._taken(run_dir))
+        if refused:
+            # All or nothing, as on a real node: the spool stays as it was.
+            report["refused"] = refused
+            report["taken"] = list(refused)
+            return report, (self._state() if self.ever else None), (99000 if self.up else None)
         self.config = config
         self.deps = deps
         self.scripts.update(scripts or {})
-        self.syncs.append(([spec["job_id"] for spec in specs], want_agent))
-        report = {"claimed": [], "kept": [], "missing": [], "migrated": [], "taken": []}
         kept = []
         for spec in specs:
             if self._key(spec) in self.claimed or self._taken(spec["run_dir"]):
@@ -542,8 +549,10 @@ class FakeNodeAgent:
         gpus = int(spec.get("gpus") or 0)
         if gpus <= 0:
             limit = int(self.config.get("max_cpu_jobs_per_node") or 0)
-            busy = len([e for e in self.current if int(e.get("gpus") or 0) <= 0])
-            busy += int(self.config.get("cpu_jobs_elsewhere") or 0)
+            own = [e for e in self.current if int(e.get("gpus") or 0) <= 0]
+            mine = {e.get("run_dir") for e in own}
+            busy = len(own) + len([run_dir for run_dir in self.config.get("cpu_runs") or []
+                                   if run_dir not in mine])
             return None if limit and busy >= limit else []
         mode = spec.get("gpu_mode") or self.config.get("gpu_mode") or "exclusive"
         needed = int(spec.get("vram_mb") or 0)
@@ -682,10 +691,10 @@ class FakeBackend:
         return self.node.nvml_payload()
 
     def node_sync(self, *, node_name, spool_root, queue_id, specs, deps, scripts, config,
-                  want_agent, legacy=(), check=None, timeout=None):
+                  want_agent, legacy=(), check=None, timeout=None, require=None):
         if not self.node.online:
             raise TransportError(f"{self.name}: unreachable")
-        return self.runner.sync(list(specs), deps, scripts, config, want_agent, check)
+        return self.runner.sync(list(specs), deps, scripts, config, want_agent, check, require)
 
     def node_stop(self, *, node_name, spool_root=None, hard=False, timeout=None, restart=False,
                   queue_id=""):

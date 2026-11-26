@@ -95,7 +95,11 @@ as `CUDA_VISIBLE_DEVICES` (they arrive in `NVIDB_ASSIGNED_GPUS`), and its
 `job.json` records them. CPU-only jobs are held to `max_cpu_jobs_per_node`,
 counting the ones the queue host started there itself. A drained node is
 handed nothing new; what it already holds stays there, and its agent starts
-none of it until the node is resumed.
+none of it until the node is resumed. A job an agent holds stays with it until
+a scheduler pass that reaches the node takes it back, even if a change to the
+configuration means it could now run elsewhere: while that node is
+unreachable its agent may still start it, so it is placed nowhere else
+meanwhile. Cancel it to give up on it.
 
 Jobs handed to an agent reserve capacity before they start, so the ordinary
 queue cannot reuse that capacity. An exclusive lane may hold its next job while
@@ -614,7 +618,9 @@ shell round trip.
 The directory is `~/.nvidb/jobs/q-<queue id>/<id>/` by default (a later attempt
 adds `-attempt-<n>`). Job ids only mean something inside one queue, so each
 queue keeps its jobs, and its node agent's spool under `~/.nvidb/spool/`, in a
-directory of its own.
+directory of its own. A queue that launched jobs before queues had their own
+directories keeps its job directories flat (see the 1.10.1 upgrade note), but
+its agent's spool is its own all the same: nothing older reads that root.
 
 The spool, `~/.nvidb/spool/q-<queue id>/<node>/`, is the only thing installed:
 the agent's program (`agent.py`, under the node's `python3`), its supervisor,

@@ -101,6 +101,12 @@ def test_the_flag_itself_stays_here(argv):
         "NVIDB_QUEUE_NO_REMOTE=1 /x/nvidb queue status --no-tick")
 
 
+def test_the_monitors_own_remote_switch_is_forwarded_untouched():
+    target = {"host": "h", "nvidb": "/x/nvidb", "keeper": "off"}
+    assert remote_mod.build_command(target, ["--remote", "queue", "status"]).splitlines()[-1] == (
+        "NVIDB_QUEUE_NO_REMOTE=1 /x/nvidb --remote queue status")
+
+
 def test_every_command_goes_to_the_named_machine(parser, home, forwarded, monkeypatch):
     for argv in (["job", "ls", "--here", "--remote", "lab7"],
                  ["queue", "role", "--remote", "lab7", "--json"],

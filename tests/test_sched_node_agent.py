@@ -81,15 +81,17 @@ class Node:
         )
         return self.shell(command)
 
-    def fake_driver(self, tmp_path, cards):
+    def fake_driver(self, tmp_path, cards, calls=None):
         """Put an `nvidia-smi` on the agent's PATH that reports `cards`:
-        {index: (total MiB, used MiB)}, with no compute processes."""
+        {index: (total MiB, used MiB)}, with no compute processes. Each call
+        adds a line to `calls`, when given."""
         bin_dir = tmp_path / "bin"
         bin_dir.mkdir(exist_ok=True)
         rows = "\n".join(f"{index}, GPU-{index}, {total}, {used}, {total - used}"
                          for index, (total, used) in sorted(cards.items()))
         smi = bin_dir / "nvidia-smi"
-        smi.write_text("#!/bin/sh\ncase \"$*\" in *query-gpu*) cat <<'EOF'\n"
+        smi.write_text("#!/bin/sh\n" + (f"echo called >> '{calls}'\n" if calls else "")
+                       + "case \"$*\" in *query-gpu*) cat <<'EOF'\n"
                        + rows + "\nEOF\n;; esac\n")
         smi.chmod(0o755)
         self.env["PATH"] = f"{bin_dir}{os.pathsep}{self.env.get('PATH', '')}"
@@ -432,13 +434,73 @@ def test_cpu_jobs_wait_for_a_slot_highest_priority_first(node, tmp_path):
     node.sync([node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done", lane=None),
                node.spec(2, "echo newer", lane=None),
                node.spec(3, "echo urgent", lane=None, priority=5)],
-              config={"max_cpu_jobs_per_node": 2, "cpu_jobs_elsewhere": 1})
+              config={"max_cpu_jobs_per_node": 2, "cpu_runs": ["/elsewhere/launched/by/the/host"]})
     wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
     assert "all 2 CPU slots of this node are taken" in node.state()["waiting"]["2"]
     gate.touch()
     wait_for(lambda: node.exit_code(2) == 0)
     started = [line.split()[2] for line in node.log().splitlines() if " started as pid " in line]
     assert started == ["3", "1", "2"]
+
+
+def test_a_cpu_job_the_agent_runs_itself_is_counted_once(node, tmp_path):
+    """The queue host lists every CPU job of its queue running here; the
+    agent's own among them are not counted a second time."""
+    gate = tmp_path / "gate"
+    first = node.spec(1, f"while [ ! -f {gate} ]; do sleep 0.05; done", lane=None)
+    node.sync([first], config={"max_cpu_jobs_per_node": 2})
+    wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    node.sync([node.spec(2, "echo two", lane=None)],
+              config={"max_cpu_jobs_per_node": 2, "cpu_runs": [first[0]["run_dir"]]})
+    wait_for(lambda: node.exit_code(2) == 0, message="the second slot to be used")
+    gate.touch()
+
+
+def test_a_poll_asks_the_driver_once_however_many_jobs_wait(node, tmp_path):
+    calls = tmp_path / "nvidia-smi-calls"
+    node.fake_driver(tmp_path, {0: (24000, 0)}, calls=calls)
+    node.sync([node.spec(n, "true", lane=None, gpus=1, gpu_ids=[0], vram_mb=30000,
+                         gpu_mode="shared") for n in range(1, 11)],
+              config={"interval": 0.3})
+    wait_for(lambda: len(node.state().get("waiting", {})) == 10)
+
+    def count():
+        return len(calls.read_text().splitlines()) if calls.exists() else 0
+
+    seen, start = [], None
+    deadline = time.time() + 30
+    while len(seen) < 4 and time.time() < deadline:
+        at = node.state().get("at")
+        if at not in seen:
+            seen.append(at)
+            if start is None:
+                start = count()
+        time.sleep(0.02)
+    assert len(seen) == 4
+    # Three polls, ten waiting jobs: one snapshot (two calls) each, not twenty.
+    assert count() - start <= 2 * 4
+
+
+def test_a_card_is_not_given_twice_when_the_node_ledger_cannot_be_used(node, tmp_path):
+    node.fake_driver(tmp_path, {0: (24000, 0)})
+    (node.home / ".nvidb").mkdir()
+    (node.home / ".nvidb" / "ledger").write_text("a file where the ledger would be\n")
+    gate = tmp_path / "gate"
+    hold = f"while [ ! -f {gate} ]; do sleep 0.05; done"
+    node.sync([node.spec(n, hold, lane=None, gpus=1, gpu_ids=[0], vram_mb=15000,
+                         gpu_mode="shared") for n in (1, 2)])
+    wait_for(lambda: [entry["job_id"] for entry in node.state().get("current", [])] == [1])
+    wait_for(lambda: "GPU 0 has" in node.state().get("waiting", {}).get("2", ""))
+    assert not node.run_dir(2).exists()
+    gate.touch()
+    wait_for(lambda: node.exit_code(2) == 0)
+
+
+def test_a_command_with_carriage_returns_runs(node):
+    """Pasted from a Windows editor: the script reaches the node byte for byte."""
+    node.sync([node.spec(1, "echo pasted\r # from windows\r")])
+    wait_for(lambda: node.exit_code(1) == 0, message="the job to run")
+    assert "waits for its script" not in json.dumps(node.state().get("waiting", {}))
 
 
 # --- staying alive, and handing over -------------------------------------------------

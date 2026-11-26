@@ -136,15 +136,21 @@ def split_command(argv: Sequence[str]) -> Tuple[List[str], List[str]]:
 def _strip_local_flags(head: Sequence[str]) -> List[str]:
     out: List[str] = []
     skip = False
+    # Before `queue`/`job`, `--remote` is the monitor's own switch, which
+    # takes no value and means nothing to the queue: it is left alone.
+    command_seen = False
     for token in head:
         if skip:
             skip = False
             continue
-        if token in _LOCAL_ONLY_FLAGS:
+        local = _LOCAL_ONLY_FLAGS if command_seen else ("--db-path", "--local")
+        if token in local:
             skip = token in _LOCAL_VALUE_FLAGS
             continue
-        if any(token.startswith(f"{flag}=") for flag in _LOCAL_ONLY_FLAGS):
+        if any(token.startswith(f"{flag}=") for flag in local):
             continue
+        if token in ("queue", "q", "job"):
+            command_seen = True
         out.append(token)
     return out
 

@@ -61,8 +61,10 @@ def _own_queue(cfg: dict, db_path: Optional[str]) -> Dict[str, Any]:
             queue["jobs"] = dbm.job_counts(conn)
         queue["job_root"] = records.queue_root(
             str(settings["job_root"]), queue["id"], queue["layout"])
+        # Node agent spools are every queue's own, whatever its job layout.
         queue["lane_root"] = records.queue_root(
-            str(settings.get("node_spool_root") or DEFAULT_SPOOL_ROOT), queue["id"], queue["layout"])
+            str(settings.get("node_spool_root") or DEFAULT_SPOOL_ROOT), queue["id"],
+            records.LAYOUT_QUEUE)
     keeper = keeper_mod.status()
     queue["keeper"] = {"installed": keeper["installed"], "running": keeper["running"]}
     return queue

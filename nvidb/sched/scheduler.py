@@ -295,6 +295,7 @@ class NodeBackend:
         legacy: Sequence[dict],
         check: Dict[str, str],
         timeout: float,
+        require: Optional[Dict[str, str]] = None,
     ) -> Tuple[dict, Optional[dict], Optional[int]]:
         """Bring the node's agent spool up to date, keep its agent up, and
         read what it did: (sync report, agent state, live agent pid).
@@ -305,7 +306,7 @@ class NodeBackend:
         command = node_agent.build_sync_command(
             node_name=node_name, spool_root=spool_root, queue_id=queue_id, specs=list(specs),
             deps=deps, scripts=scripts, config=config, want_agent=want_agent,
-            legacy=legacy, check=check,
+            legacy=legacy, check=check, require=require,
         )
         result = self.transport.run(command, timeout=timeout)
         if result.exit_status != 0:
@@ -2836,6 +2837,33 @@ class Scheduler:
                 _charge_budgets(out, placement[1], job.vram_mb)
         return out
 
+    def _promised_cpu_starts(self, node: Node) -> int:
+        """CPU slots the node's agent is about to use: one for each CPU job it
+        holds outside any lane, and in a lane only for those among the jobs it
+        may run beside what already runs there."""
+        staged = self._runnable_promises(self._staged_jobs(node))
+        count = len([job for job in staged if not job.lane and job.gpus <= 0])
+        running: Dict[str, int] = {}
+        for job in dbm.live_jobs(self.conn, node.name):
+            if job.lane:
+                running[job.lane] = running.get(job.lane, 0) + 1
+        by_lane: Dict[str, List[Job]] = {}
+        for job in staged:
+            if job.lane:
+                by_lane.setdefault(job.lane, []).append(job)
+        for name, jobs in by_lane.items():
+            lane = dbm.get_lane(self.conn, name)
+            room = max(0, self._agent_lane_limit(lane) - running.get(name, 0))
+            count += len([job for job in sorted(jobs, key=_lane_order)[:room] if job.gpus <= 0])
+        return count
+
+    def _agent_lane_limit(self, lane: Optional[Lane]) -> int:
+        """How many of a lane's jobs its node's agent runs at once."""
+        if self._gpu_mode() == "exclusive":
+            return 1
+        limit = max(1, int(lane.concurrency if lane else 1))
+        return max(1, min(limit, self._max_gpu_jobs() or limit))
+
     def _runnable_promises(self, staged: List[Job]) -> List[Job]:
         """Jobs handed to a node that can run before someone decides something.
 
@@ -2894,11 +2922,9 @@ class Scheduler:
                 if job.gpus <= 0 and job.node:
                     running_cpu[job.node] = running_cpu.get(job.node, 0) + 1
             for node in nodes:
-                # The node's agent is about to start these.
-                promised = [job for job in self._runnable_promises(self._staged_jobs(node))
-                            if job.gpus <= 0]
                 cpu_slots[node.name] = max(
-                    0, max_cpu_jobs - running_cpu.get(node.name, 0) - len(promised)
+                    0, max_cpu_jobs - running_cpu.get(node.name, 0)
+                    - self._promised_cpu_starts(node)
                 )
 
         budgets = {node.name: self._gpu_budgets(node) for node in nodes}
@@ -2906,9 +2932,11 @@ class Scheduler:
         # Lanes are an explicit order a person wrote down, so they are placed
         # before the opportunistic pool competes for the same budget.
         lane_pending = [job for job in pending if job.lane]
-        # A job bound to one node is that node's agent's to start.
+        # A job bound to one node is that node's agent's to start, and one an
+        # agent was handed stays its own until a sync of that node takes it
+        # back: placing it elsewhere meanwhile could run it twice.
         free_pending = [job for job in pending
-                        if not job.lane and self._bound_node(job) is None]
+                        if not job.lane and self._bound_node(job) is None and not job.synced_node]
         if lane_pending:
             self._dispatch_lanes(
                 lane_pending, nodes, budgets, inventory, headroom, max_jobs, summary
@@ -3087,9 +3115,16 @@ class Scheduler:
     # --- node agents --------------------------------------------------------
 
     def _spool_root(self) -> str:
-        """Where this queue's node agents keep their spools, on every node."""
-        return self._node_root(
-            str(self.settings.get("node_spool_root") or node_agent.DEFAULT_SPOOL_ROOT)
+        """Where this queue's node agents keep their spools, on every node.
+
+        Always the queue's own directory, even for a queue that keeps the
+        flat layout for its job directories: no older process knows this
+        root, and a spool shared by two such queues would let only the
+        first ever sync there.
+        """
+        return records.queue_root(
+            str(self.settings.get("node_spool_root") or node_agent.DEFAULT_SPOOL_ROOT),
+            self.queue_id, records.LAYOUT_QUEUE,
         )
 
     def _lane_spool_root(self) -> str:
@@ -3349,12 +3384,13 @@ class Scheduler:
             "headroom_mb": int(self.settings["headroom_mb"]),
             "max_jobs_per_gpu": self._max_gpu_jobs(),
             "max_cpu_jobs_per_node": int(self.settings.get("max_cpu_jobs_per_node") or 0),
-            # CPU jobs this queue started there itself, which count against
-            # the same limit as the agent's own.
-            "cpu_jobs_elsewhere": len([
-                job for job in dbm.live_jobs(self.conn, node.name)
-                if job.gpus <= 0 and self._bound_node(job) != node.name
-            ]),
+            # Every CPU job of this queue running there, by run directory: the
+            # agent counts the ones it did not start itself against the same
+            # limit as its own, and only it knows which those are.
+            "cpu_runs": sorted(
+                job.run_dir for job in dbm.live_jobs(self.conn, node.name)
+                if job.gpus <= 0 and job.run_dir
+            ),
             "placement": str(self.settings.get("placement") or "spread"),
             "gpu_allowlist": sorted(mask) if mask is not None else None,
             # A drained, ignored or removed node starts nothing new.
@@ -3397,8 +3433,13 @@ class Scheduler:
         probe: Optional[NodeProbe] = None,
         exclude: Sequence[int] = (),
         overrides: Optional[Dict[int, Job]] = None,
+        require: Optional[Dict[str, str]] = None,
     ) -> Dict[str, Any]:
         """Keep this node's agent stocked, alive and observed, in one round trip.
+
+        With `require` (attempt key -> run directory), the node applies none
+        of it when any of those attempts was already taken, and says so in
+        the report's `refused`.
 
         Returns the node's report, with the digest of every script it now
         holds by job id (`digests`). Raises TransportError when the node could
@@ -3434,7 +3475,8 @@ class Scheduler:
             return backend.node_sync(
                 node_name=node.name, spool_root=self._spool_root(), queue_id=self.queue_id,
                 specs=specs, deps=deps, scripts=scripts, config=config,
-                want_agent=bool(specs) or busy, legacy=legacy, check=check, timeout=timeout,
+                want_agent=bool(specs) or busy, legacy=legacy, check=check,
+                require=dict(require or {}), timeout=timeout,
             )
 
         try:
@@ -3449,6 +3491,12 @@ class Scheduler:
                 summary["errors"].append({"node": node.name, "error": f"node sync: {error}"})
             raise
         self._renew_if_ticking(in_tick)
+        if report.get("refused"):
+            # Nothing changed there, so nothing here changes either.
+            self._record_agent_state(node, state if agent_pid else None)
+            if state:
+                self._adopt_agent_state(node, state, summary if summary is not None else {})
+            return dict(report, digests={})
         if legacy:
             dbm.set_meta(self.conn, f"node_agent_migrated:{node.name}", "1")
             if report.get("migrated"):
@@ -3514,7 +3562,13 @@ class Scheduler:
         node = dbm.get_node(self.conn, node_name)
         if node is None:
             raise TransportError(f"node {node_name} is not configured")
-        report = self._sync_node_agent(node, None, exclude=exclude, overrides=overrides)
+        require = {}
+        for job_id in targets:
+            job = dbm.get_job(self.conn, int(job_id))
+            if self._synced(job) == node_name:
+                require[f"{job.id}-{job.attempt + 1}"] = job.run_dir
+        report = self._sync_node_agent(node, None, exclude=exclude, overrides=overrides,
+                                       require=require)
         started = {int(entry["job_id"]) for entry in report.get("claimed") or []}
         started |= {int(key.split("-")[0]) for key in report.get("taken") or []}
         return started & {int(job_id) for job_id in targets}, report.get("digests") or {}
@@ -3619,6 +3673,12 @@ class Scheduler:
             match = re.match(r"dependency (\d+) ended as ", str(reason or ""))
             if (job is None or job.state != "pending" or job.held_reason or match is None
                     or int(match.group(1)) not in job.depends_on):
+                continue
+            # The report can predate this pass: a dependency requeued since
+            # no longer holds anything, and one that just ended badly is
+            # held by this queue's own dependency pass next time.
+            dep = dbm.get_job(self.conn, int(match.group(1)))
+            if dep is None or not dep.is_terminal or dep.state == "completed":
                 continue
             self._hold(job, str(reason), summary)
 
@@ -3757,6 +3817,8 @@ class Scheduler:
             for job in sorted(queues[lane_name], key=_lane_order):
                 if running.get(lane_name, 0) >= lane.concurrency:
                     break
+                if job.synced_node:
+                    break  # an agent may still start it; taken back on its next sync
                 blocked = self._gate(job, inventory, headroom, summary)
                 if blocked in ("impossible", "gone"):
                     # It was just failed, so it has left the queue. Carrying on
@@ -4383,19 +4445,22 @@ def _shared_charge(
         return max(int(job.vram_mb or 0), measured.get(job.id, 0))
 
     loose = [job for job in active if not job.lane]
+    # Promised outside any lane: each starts on its own, whenever it fits.
+    loose_promised = [job for job in promised if not job.lane]
     lanes: Dict[str, Tuple[List[int], List[int]]] = {}
     for job in active:
         if job.lane:
             lanes.setdefault(job.lane, ([], []))[0].append(footprint(job))
-    for job in sorted(promised, key=_lane_order):
+    for job in sorted((job for job in promised if job.lane), key=_lane_order):
         lanes.setdefault(job.lane, ([], []))[1].append(int(job.vram_mb or 0))
 
-    reserved = sum(footprint(job) for job in loose)
-    slots = len(loose)
+    reserved = (sum(footprint(job) for job in loose)
+                + sum(int(job.vram_mb or 0) for job in loose_promised))
+    slots = len(loose) + len(loose_promised)
     own_mb = own_jobs = 0
     for name, (running, queued) in lanes.items():
         limit = max(1, int(concurrency.get(name, 1)))
-        if name == staging_lane:
+        if staging_lane is not None and name == staging_lane:
             limit -= 1
             own_mb, own_jobs = sum(running), len(running)
         candidates = sorted(running + queued[:limit], reverse=True)

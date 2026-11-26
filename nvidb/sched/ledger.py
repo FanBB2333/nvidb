@@ -279,19 +279,23 @@ def card_room(index, cards, usage, groups, held):
 
 
 def choose_cards(candidates, count, needed, headroom, mode, entries, queue_id, max_jobs,
-                 spread=True):
+                 spread=True, snapshot=None, groups=None):
     """(the `count` cards of `candidates` to give a job asking `needed` MiB
     on each, None) - or (None, why none can be given now).
 
     Spread hands out the cards with the most room, pack the ones with the
     least that still fit, as the queue host would have placed the job.
+    `snapshot` and `groups` reuse a `gpu_snapshot()` and a
+    `process_group_table()` already taken.
     """
-    snapshot = gpu_snapshot() if (mode or needed) else None
-    groups = process_group_table() if snapshot and snapshot[1] else {}
+    if snapshot is None:
+        snapshot = gpu_snapshot() if (mode or needed) else None
+    if groups is None:
+        groups = process_group_table() if snapshot and snapshot[1] else {}
     fitting, problems = [], []
     for index in candidates:
         problem = admission_problem([index], needed, headroom, mode, entries, queue_id,
-                                    max_jobs, snapshot=snapshot or False)
+                                    max_jobs, snapshot=snapshot or False, groups=groups)
         if problem is not None:
             problems.append(problem)
             continue
@@ -305,7 +309,7 @@ def choose_cards(candidates, count, needed, headroom, mode, entries, queue_id, m
 
 
 def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jobs,
-                      snapshot=None):
+                      snapshot=None, groups=None):
     """Why a job asking `needed` MiB on each card in `indices` cannot start
     now, or None when it can.
 
@@ -314,7 +318,8 @@ def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jo
     in exclusive mode it must be free of reservations and processes, and in
     shared mode it must hold what the job asks for after everything already
     promised there, whether or not those jobs have allocated it yet.
-    `snapshot` reuses a `gpu_snapshot()` already taken (False: it failed).
+    `snapshot` reuses a `gpu_snapshot()` already taken (False: it failed),
+    and `groups` a `process_group_table()`.
     """
     on_card = dict((index, [entry for entry in entries
                             if index in (entry.get("gpu_ids") or [])]) for index in indices)
@@ -342,7 +347,8 @@ def admission_problem(indices, needed, headroom, mode, entries, queue_id, max_jo
             if any(card == index for card, _pid in usage):
                 return "GPU %d runs processes this queue did not start" % index
         return None
-    groups = process_group_table() if usage else {}
+    if groups is None:
+        groups = process_group_table() if usage else {}
     for index in indices:
         free = card_room(index, cards, usage, groups, on_card[index])
         if free < needed + headroom:

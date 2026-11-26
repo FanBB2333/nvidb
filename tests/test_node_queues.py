@@ -87,8 +87,10 @@ def test_a_queue_that_already_launched_work_keeps_the_flat_layout(tmp_path, purg
     try:
         assert dbm.node_layout(conn) == "flat"
         scheduler = Scheduler(conn, cfg={"servers": []}, settings=None)
-        assert scheduler._spool_root() == ".nvidb/spool"
         assert scheduler._lane_spool_root() == ".nvidb/lanes"
+        # Node agents are new: no older process knows their spools, so even
+        # a flat queue keeps its own, which another flat queue cannot take.
+        assert scheduler._spool_root() == f".nvidb/spool/q-{scheduler.queue_id}"
         scheduler.close()
     finally:
         conn.close()

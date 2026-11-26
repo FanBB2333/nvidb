@@ -445,6 +445,75 @@ def test_a_pool_on_one_node_is_that_nodes_to_start(tmp_path, cluster):
         conn.close()
 
 
+def test_a_job_an_unreachable_node_holds_is_placed_nowhere_else(tmp_path, cluster, monkeypatch):
+    """A's agent holds it; while A is away the job stops being A's alone."""
+    cfg = cluster.config()
+    cfg["servers"] = [server for server in cfg["servers"] if server["nickname"] == "A"]
+    conn = dbm.open_db(tmp_path / "one.db")
+    sched = make_scheduler(conn, cluster, cfg=cfg, gpu_mode="shared")
+    monkeypatch.setattr(_agent(cluster), "_advance", lambda lane_name=None: None)
+    sched.tick(force=True)
+    job = sched.submit("on A", vram="1G")
+    sched.tick(force=True)
+    assert dbm.get_job(conn, job).synced_node == "A"
+    sched.close()
+    cluster["A"].online = False
+    sched = make_scheduler(conn, cluster, gpu_mode="shared")  # B joins the queue
+    try:
+        sched.tick(force=True)
+        assert _state(sched, job) == "pending" and job not in cluster["B"].jobs
+        cluster["A"].online = True
+        sched.tick(force=True)  # A gives it back, and only then is it placed
+        assert _state(sched, job) == "running"
+        assert dbm.get_job(conn, job).synced_node is None
+    finally:
+        sched.close()
+        conn.close()
+
+
+def test_a_card_promised_to_a_job_pinned_to_it_is_not_given_away(scheduler, cluster,
+                                                                  monkeypatch):
+    monkeypatch.setattr(_agent(cluster), "_advance", lambda lane_name=None: None)
+    bound = scheduler.submit("bound", node="A", gpu_ids=[1], vram="60G")
+    scheduler.tick(force=True)
+    assert dbm.get_job(scheduler.conn, bound).synced_node == "A"
+    free = scheduler.submit("free", vram="60G")  # only A:1 could ever hold it
+    scheduler.tick(force=True)
+    assert _state(scheduler, free) == "pending"
+
+
+def test_a_serial_lane_holds_one_cpu_slot_not_one_per_queued_job(scheduler, cluster,
+                                                                  monkeypatch):
+    monkeypatch.setattr(_agent(cluster), "_advance", lambda lane_name=None: None)
+    for n in range(4):
+        scheduler.submit(f"L{n}", lane="A:0", gpus=0)
+    scheduler.submit("bound", node="A", gpus=0)
+    scheduler.tick(force=True)
+    # The lane runs one at a time; the job outside it starts on its own.
+    assert scheduler._promised_cpu_starts(dbm.get_node(scheduler.conn, "A")) == 2
+
+
+def test_an_agents_hold_from_before_a_requeue_is_not_taken(scheduler, cluster):
+    dep = scheduler.submit("dep", node="A", gpus=0)
+    after = scheduler.submit("after", node="A", gpus=0, depends_on=[dep])
+    scheduler.tick(force=True)
+    stale = {"held": {str(after): f"dependency {dep} ended as failed"}}
+    scheduler._adopt_agent_state(dbm.get_node(scheduler.conn, "A"), stale,
+                                 {"errors": [], "alerts": [], "dispatched": []})
+    assert dbm.get_job(scheduler.conn, after).held_reason is None
+    assert not [a for a in dbm.list_alerts(scheduler.conn, open_only=True) if a["job_id"] == after]
+
+
+def test_a_reorder_refused_on_the_node_changes_nothing_there(scheduler, cluster, held_lane):
+    head, second, third = held_lane
+    cluster["A"].finish_job(head)
+    _agent(cluster).poll()  # `second` starts, with no scheduler pass
+    before = [(spec["job_id"], spec["seq"]) for spec in _agent(cluster).specs]
+    with pytest.raises(ValueError, match="already started"):
+        scheduler.lane_swap(second, third)
+    assert [(spec["job_id"], spec["seq"]) for spec in _agent(cluster).specs] == before
+
+
 def test_a_drained_node_is_handed_nothing_new(scheduler, cluster):
     scheduler.set_node_enabled("A", False)
     job = scheduler.submit("waits", node="A", gpus=0)

@@ -382,7 +382,10 @@ def script_manifest(script: str) -> Optional[Dict[str, Any]]:
         if not line.startswith("printf ") or f"{MANIFEST_NAME}.tmp" not in line:
             continue
         try:
-            words = shlex.split(line.split(" > ", 1)[0])
+            words = shlex.split(line)
+            # The redirection, as its own word: a `>` inside the quoted
+            # manifest, in a job's name say, is part of a word.
+            words = words[:words.index(">")] if ">" in words else words
             if len(words) == 3:
                 return json.loads(words[2])
             if len(words) == 5:  # its cards are chosen on the node as it starts

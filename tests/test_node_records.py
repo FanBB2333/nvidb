@@ -4,7 +4,6 @@ Every job a queue launches leaves a manifest beside its run.sh, so the node
 can say what ran on it without any queue's database: `nvidb job ls --here`.
 Jobs from before manifests are still listed, from what their files say.
 """
-import base64
 import json
 import os
 import subprocess
@@ -280,6 +279,13 @@ def test_here_shows_what_this_nodes_agent_holds_and_has_not_started(
     assert sched_cli.dispatch(parser.parse_args(["job", "ls", "--here", "--json"])) == 0
     listed = json.loads(capsys.readouterr().out)["jobs"]
     assert [(entry["id"], entry["attempt"]) for entry in listed].count((7, 1)) == 1
+
+
+def test_a_manifest_is_read_back_whatever_the_job_is_called():
+    manifest = _manifest(id=7, name="a > b")
+    script = build_run_script(job_id=7, job_name="a > b", command="true", run_dir="/r/7",
+                              workdir=None, gpu_ids=[0], manifest=manifest)
+    assert records.script_manifest(script)["name"] == "a > b"
 
 
 def test_here_is_never_forwarded_to_a_queue_host(parser, root, monkeypatch, capsys):
