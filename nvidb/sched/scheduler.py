@@ -2602,14 +2602,14 @@ class Scheduler:
         staged_gpu_ids = {j.id: self._lane_gpu_ids(j) for j in staged}
         headroom = int(self.settings["headroom_mb"])
         exclusive = self._gpu_mode() == "exclusive"
+        concurrency = {lane.name: lane.concurrency for lane in dbm.get_lanes(self.conn, node.name)}
         out = []
         for gpu in self._schedulable_gpus(node):
             active = [j for j in live if gpu.index in j.gpu_ids]
             promised = [j for j in staged if gpu.index in staged_gpu_ids[j.id]]
-            reserved = max(gpu.reserved_mb, sum(j.vram_mb for j in active))
-            reserved += sum(j.vram_mb for j in promised)
-            jobs = max(gpu.queue_jobs, len(active)) + len(promised)
             if exclusive:
+                reserved = max(gpu.reserved_mb, sum(j.vram_mb for j in active))
+                reserved += sum(j.vram_mb for j in promised)
                 # An exclusive runner lane owns the card across its staged
                 # sequence. It may prefetch its successor without promising
                 # that card to another lane or to the ordinary queue.
@@ -2617,8 +2617,10 @@ class Scheduler:
                 jobs = int(occupied or bool(gpu.external_procs))
                 if staging_lane is not None:
                     reserved = 0  # same-lane jobs run serially, never together
-            elif any(j.allocation_mode == "exclusive" for j in active + promised):
-                jobs = max(jobs, self._max_gpu_jobs())
+            else:
+                reserved, jobs = _shared_charge(gpu, active, promised, concurrency, staging_lane)
+                if any(j.allocation_mode == "exclusive" for j in active + promised):
+                    jobs = max(jobs, self._max_gpu_jobs())
             out.append(GpuBudget(
                 node=node.name, index=gpu.index,
                 free_mb=max(0, gpu.mem_total_mb - gpu.external_mem_mb - reserved - headroom),
@@ -3871,6 +3873,65 @@ def _lane_job_gpus(lane: Optional[Lane], job: Job) -> List[int]:
     """The cards a lane job runs on: all of its lane's for a GPU job, none for
     a CPU job (or when the lane is unknown)."""
     return list(lane.gpu_ids) if lane is not None and job.gpus > 0 else []
+
+
+def _shared_charge(
+    gpu: GpuState,
+    active: List[Job],
+    promised: List[Job],
+    concurrency: Dict[str, int],
+    staging_lane: Optional[str],
+) -> Tuple[int, int]:
+    """(MiB, job slots) this queue holds on one shared card.
+
+    A job outside any lane holds what it reserved, or what it uses if that
+    is more. A lane runs at most `concurrency` of its jobs at once, whatever
+    is queued in it, so it never holds more than that many slots and the
+    largest that many footprints among its running jobs and the next ones in
+    line. Summing every staged job instead would make a serial lane of 50 GB
+    evaluations on a 72 GB card look as if it needed 100 GB, and nothing
+    behind the running one could ever be staged.
+
+    Seen from the lane being staged (`staging_lane`), the job being staged
+    only ever runs beside `concurrency - 1` others of its own lane.
+    """
+    measured: Dict[int, int] = {}
+    for process in gpu.processes or []:
+        if process.job_id is not None:
+            measured[process.job_id] = measured.get(process.job_id, 0) + int(process.mem_mb or 0)
+
+    def footprint(job: Job) -> int:
+        return max(int(job.vram_mb or 0), measured.get(job.id, 0))
+
+    loose = [job for job in active if not job.lane]
+    lanes: Dict[str, Tuple[List[int], List[int]]] = {}
+    for job in active:
+        if job.lane:
+            lanes.setdefault(job.lane, ([], []))[0].append(footprint(job))
+    for job in sorted(promised, key=_lane_order):
+        lanes.setdefault(job.lane, ([], []))[1].append(int(job.vram_mb or 0))
+
+    reserved = sum(footprint(job) for job in loose)
+    slots = len(loose)
+    own_mb = own_jobs = 0
+    for name, (running, queued) in lanes.items():
+        limit = max(1, int(concurrency.get(name, 1)))
+        if name == staging_lane:
+            limit -= 1
+            own_mb, own_jobs = sum(running), len(running)
+        candidates = sorted(running + queued[:limit], reverse=True)
+        mb = sum(candidates[:limit])
+        jobs = min(len(running) + len(queued), limit)
+        if name != staging_lane:
+            # What already runs is in use, even beyond a lowered limit.
+            mb, jobs = max(mb, sum(running)), max(jobs, len(running))
+        reserved += mb
+        slots += jobs
+    # The probe's own count of what runs here, which may include starts the
+    # database has not placed on this card yet.
+    reserved = max(reserved, gpu.reserved_mb - own_mb)
+    slots = max(slots, gpu.queue_jobs - own_jobs)
+    return reserved, slots
 
 
 def _charge_budgets(budgets: List[GpuBudget], gpu_ids, vram_mb: int) -> None:

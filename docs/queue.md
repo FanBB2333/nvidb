@@ -73,8 +73,11 @@ count instead: `max_cpu_jobs_per_node`, four by default.
 Jobs staged for a lane runner reserve capacity before they start, so the
 ordinary queue cannot reuse that capacity. An exclusive lane may prefetch its
 next job while retaining ownership of its cards; the runner executes that
-sequence one job at a time. Shared-mode prefetch reserves each staged job's
-memory and a per-GPU slot, and is limited by available resources.
+sequence one job at a time. In shared mode a lane that may run `C` jobs at once
+holds at most `C` slots on its cards and the largest `C` reservations among its
+running jobs and the next ones in line, however many are queued: a serial lane
+of 50 GB jobs on a 72 GB card holds one slot and 50 GB, so the job behind the
+running one is staged and starts the moment it ends.
 Runners pause new GPU starts when memory probing fails. A staged job's memory
 request cannot be edited because it may already have started; cancel and
 resubmit it instead.

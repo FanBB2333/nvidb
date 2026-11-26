@@ -107,9 +107,57 @@ def test_runner_prefetch_reserves_memory_not_yet_allocated(queue, monkeypatch):
     runner = cluster.backend_factory(db.get_node(sched.conn, "box")).runner
     monkeypatch.setattr(runner, "_advance", lambda lane_name: None)
     ids = [sched.submit("train", lane="box:0", vram="12G") for _ in range(2)]
+    pool = sched.submit("pool", vram="12G", node="box")
     sched.tick(force=True)
-    assert db.get_job(sched.conn, ids[0]).run_dir
-    assert db.get_job(sched.conn, ids[1]).run_dir is None
+    # A serial lane runs its staged jobs one after another, so both are
+    # staged and the lane holds one 12G slot, which leaves no room for a
+    # third 12G job on the 24G card until the lane's jobs have started.
+    assert all(db.get_job(sched.conn, job).run_dir for job in ids)
+    budget = sched._gpu_budgets(db.get_node(sched.conn, "box"))[0]
+    assert (budget.jobs, budget.free_mb) == (1, 24576 - 12288 - 512)
+    assert db.get_job(sched.conn, pool).state == "running"
+    assert db.get_job(sched.conn, pool).gpu_ids == [1]
+
+
+def _serial_lane_box(tmp_path, monkeypatch):
+    cluster = FakeCluster(FakeNode("A", [FakeGpu(0, "small", 32768), FakeGpu(1, "big", 73415)]))
+    conn = db.open_db(tmp_path / "serial.db")
+    sched = Scheduler(conn, cfg=cluster.config(),
+                      settings=dict(DEFAULT_SETTINGS, tick_min_interval=0, gpu_mode="shared"),
+                      backend_factory=cluster.backend_factory)
+    sched.sync_nodes_from_config()
+    return sched, cluster
+
+
+def test_a_serial_lane_stages_its_next_job_while_one_runs(tmp_path, monkeypatch):
+    """The case that kept a laptop awake: X1 (50G) runs on the 72G card and
+    X2 (50G) waits behind it in the same lane. X2 used to be charged on top of
+    X1 and was never staged, so it could only start at a later scheduler
+    pass after X1 exited."""
+    sched, cluster = _serial_lane_box(tmp_path, monkeypatch)
+    node = cluster["A"]
+    x1 = sched.submit("X1", lane="A:1", vram="50G")
+    sched.tick(force=True)
+    node.job_allocates(x1, 1, 50 * 1024)
+    x2 = sched.submit("X2", lane="A:1", vram="50G")
+    x3 = sched.submit("X3", lane="A:1", vram="50G")
+    sched.tick(force=True)
+    assert db.get_job(sched.conn, x1).state == "running"
+    assert db.get_job(sched.conn, x2).run_dir
+    # Charged against everything else on the card as one 50G slot, not two.
+    budget = next(b for b in sched._gpu_budgets(db.get_node(sched.conn, "A")) if b.index == 1)
+    assert budget.jobs == 1
+    assert budget.free_mb == 73415 - 50 * 1024 - 512
+
+    # X1 ends; the runner starts X2 on its own, with no scheduler pass.
+    runner = cluster.backend_factory(db.get_node(sched.conn, "A")).runner
+    node.finish_job(x1)
+    state = runner.poll("A:1")
+    assert [entry["job_id"] for entry in state["current"]] == [x2]
+    sched.tick(force=True)
+    assert db.get_job(sched.conn, x2).state == "running"
+    assert db.get_job(sched.conn, x3).run_dir
+    sched.close()
 
 
 @pytest.mark.parametrize("missing_ack", [False, True])
