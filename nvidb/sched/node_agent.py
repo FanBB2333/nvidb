@@ -278,15 +278,22 @@ class Job(object):
         return None
 
     def start(self, script, environment):
+        """Start the attempt; False when something else took it first."""
         run_dir = self.run_dir
         try:
             os.makedirs(run_dir)
         except OSError as error:
             if error.errno != errno.EEXIST:
                 raise
-        # Marks the attempt as taken before anything can run, for this agent,
-        # the next one and every controller: an attempt never starts twice.
-        open(os.path.join(run_dir, "launch.claimed"), "a").close()
+        # The lock a controller's own launch of an attempt holds while it
+        # checks and marks it. Under it, the attempt is marked as taken before
+        # anything can run - for this agent, the next one and every
+        # controller - so it never starts twice, whoever else tries.
+        with open(os.path.join(run_dir, "launch.lock"), "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if attempt_claimed(run_dir):
+                return False
+            open(os.path.join(run_dir, "launch.claimed"), "a").close()
         write_atomic(os.path.join(run_dir, "run.sh"), script, 0o755)
         out = open(os.path.join(run_dir, "stdout.log"), "wb")
         err = open(os.path.join(run_dir, "stderr.log"), "wb")
@@ -308,6 +315,7 @@ class Job(object):
         except (IOError, OSError):
             pass
         log("job %s started as pid %s" % (self.job_id, self.pid))
+        return True
 
     def recover(self, record):
         """Take over an attempt a previous agent claimed. False when it is over."""
@@ -664,11 +672,19 @@ class Agent(object):
                 lock.close()
         self.said.pop("wait-%s" % spec_key(spec), None)
         try:
-            job.start(script, self.environment())
+            started = job.start(script, self.environment())
         except Exception as error:  # a bad spec must not stop the agent
             job.fail_start(str(error))
             self.retire(job)
             return "skipped"
+        if not started:
+            # Launched by a controller a moment ago: never a second copy.
+            try:
+                os.unlink(job.path)
+            except OSError:
+                pass
+            self.adopt_unclaimed(spec)
+            return "started" if any(other.key == job.key for other in self.current) else "skipped"
         self.current.append(job)
         return "started"
 
@@ -868,6 +884,7 @@ DEFAULT_IDLE_EXIT = 900.0
 SYNC_MARKER = "NVIDB_NODE_SYNC"
 STATE_MARKER = "NVIDB_NODE_STATE"
 STOP_MARKER = "NVIDB_NODE_STOPPED"
+AGENT_MARKER = "NVIDB_NODE_AGENT"
 
 # Written into a migrated lane runner's spool. Controllers that still run the
 # old code check that a spool names their queue before staging into it; this
@@ -950,10 +967,21 @@ def alive_with(pid, marker):
 
 
 def migrate(legacy):
-    """Take over a lane runner's spool from before node agents existed."""
+    """Take over a lane runner's spool from before node agents existed.
+
+    A lane that never had one gets a fenced spool all the same: a controller
+    still running the old code would otherwise create it and start a lane
+    runner beside this agent, and the two would start the same job.
+    """
     lane_dir = os.path.expanduser(legacy["dir"])
-    if not os.path.isdir(lane_dir) or os.path.exists(os.path.join(lane_dir, "migrated")):
+    if os.path.exists(os.path.join(lane_dir, "migrated")):
         return False
+    existed = os.path.isdir(lane_dir)
+    try:
+        os.makedirs(lane_dir)
+    except OSError as error:
+        if error.errno != errno.EEXIST:
+            raise
     lane = read_json(os.path.join(lane_dir, "lane.json")) or {}
     if lane.get("queue_id") and lane["queue_id"] != queue_id:
         return False  # another queue's lane, sharing the flat layout
@@ -1008,7 +1036,7 @@ def migrate(legacy):
         write_atomic(os.path.join(lane_dir, "lane.json"), json.dumps(lane))
         open(os.path.join(lane_dir, "stop"), "a").close()
         write_atomic(os.path.join(lane_dir, "migrated"), "%s\n" % d)
-    return True
+    return existed
 
 
 for name in ("claimed", "scripts"):
@@ -1022,7 +1050,7 @@ if config.get("queue_id") and config["queue_id"] != queue_id:
     sys.stderr.write("node spool %s belongs to queue %s\n" % (d, config["queue_id"]))
     raise SystemExit(1)
 
-report = {"claimed": [], "kept": [], "missing": [], "migrated": []}
+report = {"claimed": [], "kept": [], "missing": [], "migrated": [], "taken": []}
 for legacy in payload.get("legacy") or []:
     if migrate(legacy):
         report["migrated"].append(legacy["lane"])
@@ -1061,6 +1089,12 @@ with open(os.path.join(d, "spool.lock"), "a") as lock:
                 report["missing"].append(key)
         specs.append(spec)
         report["kept"].append(key)
+    # Attempts the controller no longer hands over, and whether something
+    # already took them: one that started is the controller's to adopt, not
+    # to forget.
+    for key, run_dir in sorted((payload.get("check") or {}).items()):
+        if key in claimed or taken(run_dir):
+            report["taken"].append(key)
     wanted = set(key + ".sh" for key in report["kept"])
     for name in os.listdir(os.path.join(d, "scripts")):
         if name.endswith(".sh") and name not in wanted:
@@ -1086,6 +1120,7 @@ def build_sync_command(
     config: dict,
     want_agent: bool,
     legacy: Sequence[dict] = (),
+    check: Optional[Dict[str, str]] = None,
     python_exe: str = "python3",
     quiesce_timeout: float = 15.0,
 ) -> str:
@@ -1094,7 +1129,8 @@ def build_sync_command(
     payload = json.dumps({
         "queue_id": queue_id, "marker": SYNC_MARKER, "fence": LEGACY_FENCE,
         "specs": list(specs), "deps": deps, "scripts": scripts, "config": config,
-        "legacy": list(legacy), "quiesce_timeout": float(quiesce_timeout),
+        "legacy": list(legacy), "check": dict(check or {}),
+        "quiesce_timeout": float(quiesce_timeout),
     })
     lines = [
         f"d={spool_dir_expr(spool_root, node_name)}",
@@ -1117,7 +1153,15 @@ def build_sync_command(
     ]
     if want_agent:
         lines += ['rm -f "$d/stop"', '/bin/sh "$d/ensure.sh" || true']
-    lines += [f"echo {STATE_MARKER}", 'cat "$d/state.json" 2>/dev/null || true']
+    lines += [
+        # Whether an agent runs right now. One just started may not have
+        # written its pid yet; the next sync sees it.
+        'p=$(cat "$d/agent.pid" 2>/dev/null | tr -d " \\n\\r")',
+        'if [ -n "$p" ] && ps -ww -o command= -p "$p" 2>/dev/null | grep -F -q -- "$d/agent.py"; then',
+        f'  echo "{AGENT_MARKER}=$p"',
+        "fi",
+        f"echo {STATE_MARKER}", 'cat "$d/state.json" 2>/dev/null || true',
+    ]
     return "\n".join(lines)
 
 
@@ -1160,6 +1204,17 @@ def parse_sync(stdout: str) -> Optional[dict]:
             except ValueError:
                 return None
             return report if isinstance(report, dict) else None
+    return None
+
+
+def parse_agent(stdout: str) -> Optional[int]:
+    """The pid of the agent running when the sync finished, or None."""
+    for line in (stdout or "").splitlines():
+        name, sep, value = line.strip().partition("=")
+        if sep and name == AGENT_MARKER and value.isdigit():
+            return int(value)
+        if line.startswith(STATE_MARKER):
+            break
     return None
 
 

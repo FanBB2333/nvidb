@@ -90,15 +90,18 @@ def test_staged_runner_work_blocks_pool_and_overlapping_lane(queue, monkeypatch)
     overlap = sched.submit("overlap", lane="box:1", vram="1G")
     pool = sched.submit("pool", gpus=2, vram="1G")
     sched.tick(force=True)
+    # Both lanes are handed over; room is the agent's to judge when each
+    # job's turn comes. Their slots are already promised to them.
     assert db.get_job(sched.conn, lane).run_dir
-    assert db.get_job(sched.conn, overlap).run_dir is None
+    assert db.get_job(sched.conn, overlap).run_dir
     assert db.get_job(sched.conn, pool).state == "pending"
     for edit in (lambda: sched.edit_job(lane, vram="2G"), lambda: sched.lane_assign(lane, None)):
         with pytest.raises(ValueError, match="staged"):
             edit()
     sched.cancel(lane)
+    sched.cancel(overlap)
     sched.tick(force=True)
-    assert db.get_job(sched.conn, overlap).run_dir
+    assert db.get_job(sched.conn, pool).state == "running"
 
 
 def test_runner_prefetch_reserves_memory_not_yet_allocated(queue, monkeypatch):
@@ -165,19 +168,19 @@ def test_uncertain_runner_sync_prevents_reusing_node_capacity(queue, monkeypatch
     sched, cluster = queue
     sched.settings["gpu_mode"] = "shared"
     backend = cluster.backend_factory(db.get_node(sched.conn, "box"))
-    sync = backend.lane_sync
+    sync = backend.node_sync
     def uncertain(**kwargs):
         if missing_ack:
-            return None
+            raise TransportError("node did not acknowledge its spool")
         raise TransportError("reply lost after staging")
-    monkeypatch.setattr(backend, "lane_sync", uncertain)
+    monkeypatch.setattr(backend, "node_sync", uncertain)
     lane = sched.submit("lane", lane="box:0", vram="1G")
     pool = sched.submit("pool", gpus=2, vram="1G")
     result = sched.tick(force=True)
     assert result["nodes_down"] == 1
     assert db.get_job(sched.conn, pool).state == "pending"
     assert db.get_job(sched.conn, lane).run_dir
-    monkeypatch.setattr(backend, "lane_sync", sync)
+    monkeypatch.setattr(backend, "node_sync", sync)
     sched.tick(force=True)
     assert db.get_job(sched.conn, lane).state == "running"
     assert db.get_job(sched.conn, pool).state == "running"
@@ -204,8 +207,6 @@ def test_switch_to_shared_preserves_staged_exclusive_without_estimate(queue, mon
     job = sched.submit("exclusive", lane="box:0,1", gpus=2)
     sched.tick(force=True)
     assert db.get_job(sched.conn, job).allocation_mode == "exclusive"
-    with pytest.raises(ValueError, match="staged jobs"):
-        sched.set_lane_runner("box:0,1", False)
     sched.settings["gpu_mode"] = "shared"
     pool = sched.submit("shared", gpus=2, vram="1G")
     sched.tick(force=True)

@@ -285,7 +285,7 @@ def test_a_staged_edit_cannot_bypass_the_tick_lease(runner_editors, monkeypatch,
     scheduler, editor, cluster = runner_editors
     job_id = scheduler.submit("old", lane="box:0", vram="1G")
     backend = cluster.backend_factory(db.get_node(scheduler.conn, "box"))
-    sync = backend.lane_sync
+    sync = backend.node_sync
 
     def edit_after_reservation(**kwargs):
         assert db.get_job(editor.conn, job_id).run_dir
@@ -293,7 +293,7 @@ def test_a_staged_edit_cannot_bypass_the_tick_lease(runner_editors, monkeypatch,
             editor.edit_job(job_id, **change)
         return sync(**kwargs)
 
-    monkeypatch.setattr(backend, "lane_sync", edit_after_reservation)
+    monkeypatch.setattr(backend, "node_sync", edit_after_reservation)
     assert scheduler.tick(force=True)["errors"] == []
     assert db.get_job(scheduler.conn, job_id).state == "running"
     assert db.get_job(scheduler.conn, job_id).command == "old"

@@ -120,7 +120,12 @@ CREATE TABLE IF NOT EXISTS jobs (
     progress_at     TEXT,
     -- Set while a dependency that ended badly parks this job. It stays pending
     -- and keeps its place; a person decides whether to release or drop it.
-    held_reason     TEXT
+    held_reason     TEXT,
+    -- The node whose agent spool holds this pending attempt, and the digest
+    -- of the script it was given. Set before the spool is written, so an
+    -- edit knows the node may already have the attempt.
+    synced_node     TEXT,
+    script_sha256   TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_jobs_state ON jobs(state);
@@ -289,6 +294,8 @@ _ADDED_COLUMNS = {
         "allocation_mode": "TEXT",
         "pool": "TEXT",
         "gpu_constraint": "TEXT",
+        "synced_node": "TEXT",
+        "script_sha256": "TEXT",
     },
     "lanes": {
         "runner": "INTEGER NOT NULL DEFAULT 1",
@@ -338,7 +345,23 @@ def init_schema(conn: sqlite3.Connection) -> None:
             "INSERT OR IGNORE INTO meta(key, value) VALUES('node_layout', ?)",
             (_initial_node_layout(conn),),
         )
+        conn.execute(
+            "INSERT OR IGNORE INTO meta(key, value) VALUES('lane_runners', ?)",
+            (_initial_lane_runners(conn),),
+        )
     set_meta(conn, "schema_version", SCHEMA_VERSION)
+
+
+def _initial_lane_runners(conn: sqlite3.Connection) -> str:
+    """`legacy` when this queue may have lane runners on its nodes from
+    before node agents, `none` for a queue created since.
+
+    Only a queue that existed before can have them, or older processes still
+    ticking it that would start them; its nodes are checked once each.
+    """
+    if conn.execute("SELECT 1 FROM lanes LIMIT 1").fetchone():
+        return "legacy"
+    return "legacy" if _initial_node_layout(conn) == "flat" else "none"
 
 
 def _initial_node_layout(conn: sqlite3.Connection) -> str:
@@ -428,6 +451,11 @@ def set_meta(conn: sqlite3.Connection, key: str, value) -> None:
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, str(value)),
         )
+
+
+def delete_meta(conn: sqlite3.Connection, key: str) -> None:
+    with transaction(conn):
+        conn.execute("DELETE FROM meta WHERE key = ?", (key,))
 
 
 # --- locks -----------------------------------------------------------------

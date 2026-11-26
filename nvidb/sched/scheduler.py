@@ -15,7 +15,6 @@ One tick performs three passes:
 """
 from __future__ import annotations
 
-import base64
 import json
 import os
 import re
@@ -32,6 +31,7 @@ from .. import config as nvidb_config
 from . import db as dbm
 from . import keeper as keeper_mod
 from . import ledger as ledger_mod
+from . import node_agent
 from . import records
 from . import runner_agent
 from .executor import (
@@ -91,6 +91,8 @@ _FRESH_ATTEMPT = {
     "overdue_at": None,
     "progress": None,
     "progress_at": None,
+    "synced_node": None,
+    "script_sha256": None,
 }
 
 DEFAULT_SETTINGS = {
@@ -123,16 +125,17 @@ DEFAULT_SETTINGS = {
     # recorded against the old name, so it is a set-it-once value.
     "local_node_name": "local",
     # --- lane runners ---
-    # Where a node keeps its lane spools, relative to the remote $HOME.
+    # Where a node keeps this queue's agent spool, relative to the remote $HOME.
+    "node_spool_root": ".nvidb/spool",
+    # Where lane runners kept their spools before node agents; read once per
+    # node, to take over what an older runner was running.
     "lane_spool_root": ".nvidb/lanes",
-    # How many of a lane's jobs are handed to its runner in advance. One means
-    # everything behind the running job stays a local record, so reordering it
-    # never touches the node; raising it lets a lane keep going for longer
-    # without a client, at the cost of a round trip to reorder that far ahead.
+    # No longer used: every pending job whose node is decided is handed to
+    # that node's agent. Kept so existing configuration stays valid.
     "lane_lookahead": 1,
-    # How often a runner looks at its own spool and at the job it started.
+    # How often a node agent looks at its spool and at the jobs it started.
     "lane_poll_interval": 3,
-    # How long a runner stays resident with nothing to run before exiting.
+    # How long a node agent stays resident with nothing it could start.
     "lane_idle_exit": 900,
 }
 
@@ -274,47 +277,52 @@ class NodeBackend:
         self.executor = JobExecutor(transport, job_root=job_root)
         self.probe_timeout = probe_timeout
 
-    def lane_sync(
+    def node_sync(
         self,
         *,
-        lane_name: str,
-        specs: Sequence[dict],
+        node_name: str,
         spool_root: str,
-        interval: float,
-        idle_exit: float,
-        want_runner: bool,
+        queue_id: str,
+        specs: Sequence[dict],
+        deps: Dict[str, dict],
+        scripts: Dict[str, str],
+        config: dict,
+        want_agent: bool,
+        legacy: Sequence[dict],
+        check: Dict[str, str],
         timeout: float,
-        lane_config: Optional[dict] = None,
-    ) -> Optional[dict]:
-        """Stage a lane's next jobs, keep its runner up, and read its state.
+    ) -> Tuple[dict, Optional[dict], Optional[int]]:
+        """Bring the node's agent spool up to date, keep its agent up, and
+        read what it did: (sync report, agent state, live agent pid).
 
-        One round trip for all three: a lane that cost three would spend more
-        on coordination than the scheduling it takes over.
+        One round trip for all of it: a node that cost several would spend
+        more on coordination than the scheduling it takes over.
         """
-        command = runner_agent.build_sync_command(
-            lane_name=lane_name,
-            spool_root=spool_root,
-            specs=list(specs),
-            interval=interval,
-            idle_exit=idle_exit,
-            want_runner=want_runner,
-            lane_config=lane_config,
+        command = node_agent.build_sync_command(
+            node_name=node_name, spool_root=spool_root, queue_id=queue_id, specs=list(specs),
+            deps=deps, scripts=scripts, config=config, want_agent=want_agent,
+            legacy=legacy, check=check,
         )
         result = self.transport.run(command, timeout=timeout)
         if result.exit_status != 0:
-            raise TransportError(result.stderr or "lane sync failed")
-        return runner_agent.parse_state(result.stdout)
+            raise TransportError(result.stderr.strip() or "node sync failed")
+        report = node_agent.parse_sync(result.stdout)
+        if report is None:
+            raise TransportError("node did not acknowledge its spool")
+        return report, node_agent.parse_state(result.stdout), node_agent.parse_agent(result.stdout)
 
-    def lane_stop(self, *, lane_name: str, spool_root: str, hard: bool, timeout: float) -> None:
-        """Ask a lane's runner to exit, without touching the job it started."""
+    def node_stop(self, *, node_name: str, spool_root: str, hard: bool, timeout: float,
+                  restart: bool = False) -> None:
+        """Ask the node's agent to exit, without touching the jobs it started."""
         result = self.transport.run(
-            runner_agent.build_stop_command(
-                lane_name=lane_name, spool_root=spool_root, hard=hard
+            node_agent.build_stop_command(
+                node_name=node_name, spool_root=spool_root, hard=hard, restart=restart,
+                timeout=timeout,
             ),
-            timeout=timeout,
+            timeout=timeout + 15,
         )
         if result.exit_status != 0:
-            raise TransportError(result.stderr or "runner did not stop safely")
+            raise TransportError(result.stderr.strip() or "node agent did not stop safely")
 
     def probe_gpus(self) -> dict:
         """Run the bundled NVML agent once and return its JSON payload.
@@ -1563,7 +1571,7 @@ class Scheduler:
         """Cancel local-only runner work without waiting for unrelated SSH.
 
         None means the existing exclusive cancellation path is required.
-        The transaction races only with _lane_specs' reservation: either this
+        The transaction races only with _node_spec's reservation: either this
         cancellation wins, or the run directory exists and we take the lease.
         Free-pool and legacy-lane launches still require the scheduler lease.
         """
@@ -1639,6 +1647,9 @@ class Scheduler:
         try:
             summary["ran"] = True
             observations = {}
+            # What each reachable node reported this pass, kept for syncing
+            # its agent once every node's work has been accounted for.
+            reports: Dict[str, Tuple[dict, NodeProbe]] = {}
             self._reload_config()
             self._renew_tick_lease()
             self.sync_nodes_from_config()
@@ -1661,7 +1672,7 @@ class Scheduler:
                 ):
                     continue
                 try:
-                    up = self._refresh_node(node, summary, observations)
+                    up = self._refresh_node(node, summary, observations, reports)
                 except SchedulerLeaseLost:
                     raise
                 except TransportError as error:
@@ -1679,6 +1690,10 @@ class Scheduler:
             self._enforce_timeouts(summary, observations)
             self._refresh_holds(summary)
             self._renew_tick_lease()
+            # After every node is reconciled, so each agent learns in this
+            # same pass how work elsewhere ended, and what was held because of it.
+            self._sync_node_agents(summary, reports)
+            self._renew_tick_lease()
             self._dispatch(summary)
             dbm.set_meta(self.conn, "last_tick_at", utcnow())
         finally:
@@ -1688,21 +1703,29 @@ class Scheduler:
     # --- pass 1: refresh --------------------------------------------------
 
     def _staged_jobs(self, node: Node) -> List[Job]:
-        """Lane jobs handed to a runner on this node that have not started yet.
+        """Jobs handed to this node's agent (or, before agents, a lane
+        runner) that have not been seen starting yet.
 
         They are still pending, but they already own a run directory, so the
         node can be asked about them the same way it is asked about running
         work - which is the only way to notice one that came and went between
-        two passes.
+        two passes, possibly long after the queue host last looked.
         """
+        lanes = {lane.name for lane in dbm.get_lanes(self.conn, node.name)}
         return [
             job
-            for lane in dbm.get_lanes(self.conn, node.name)
-            for job in dbm.lane_jobs(self.conn, lane.name, states=["pending"])
-            if job.run_dir
+            for job in dbm.list_jobs(self.conn, states=["pending"])
+            if job.run_dir and (job.synced_node == node.name
+                                or (job.synced_node is None and job.lane in lanes))
         ]
 
-    def _refresh_node(self, node: Node, summary: Dict[str, Any], observations: dict) -> bool:
+    def _refresh_node(
+        self,
+        node: Node,
+        summary: Dict[str, Any],
+        observations: dict,
+        reports: Optional[Dict[str, Tuple[dict, NodeProbe]]] = None,
+    ) -> bool:
         backend = self.backend(node)
         running = dbm.live_jobs(self.conn, node.name)
         staged = self._staged_jobs(node)
@@ -1741,13 +1764,8 @@ class Scheduler:
         )
         dbm.replace_node_gpus(self.conn, node.name, gpus)
         self._ensure_lanes(node, gpus)
-
-        # The lane runners are driven once the node's capacity is on record,
-        # because staging a job asks whether its lane could ever hold it.
-        self._sync_lane_runners(
-            dbm.get_node(self.conn, node.name), summary, payload=payload, probe=probe
-        )
-        self._renew_tick_lease()
+        if reports is not None:
+            reports[node.name] = (payload, probe)
 
         error = None if payload.get("ok") else str(payload.get("error") or "")[:300]
         previous = dbm.set_node_state(
@@ -1761,6 +1779,34 @@ class Scheduler:
                 message=f"{node.name} is online ({len(gpus)} GPU)",
             )
         return True
+
+    def _sync_node_agents(
+        self, summary: Dict[str, Any], reports: Dict[str, Tuple[dict, NodeProbe]]
+    ) -> None:
+        """Sync the agent of every node that answered this pass.
+
+        After each node's capacity is on record, because syncing a job asks
+        whether its lane could ever hold it. A node whose agent could not be
+        told is down for the rest of the pass: whether it took the new spool
+        is unknown, and capacity it may have promised must not be reused.
+        """
+        for name, (payload, probe) in reports.items():
+            node = dbm.get_node(self.conn, name)
+            if node is None:
+                continue
+            self._renew_tick_lease()
+            try:
+                self._sync_node_agent(node, summary, payload=payload, probe=probe)
+            except SchedulerLeaseLost:
+                raise
+            except Exception as error:  # a broken node must not stall the queue
+                message = (str(error) if isinstance(error, TransportError)
+                           else f"{type(error).__name__}: {error}")
+                if not isinstance(error, TransportError):
+                    summary["errors"].append({"node": name, "error": str(error)})
+                self._mark_node_down(node, message, summary)
+                summary["nodes_up"] -= 1
+                summary["nodes_down"] += 1
 
     def _check_disk_space(
         self, node: Node, probe: NodeProbe, summary: Dict[str, Any]
@@ -2118,6 +2164,7 @@ class Scheduler:
                                    attempt=job.attempt + 1,
                                    remote_pid=observed.pid, remote_pgid=observed.pgid,
                                    gpu_ids=self._lane_gpu_ids(job),
+                                   synced_node=None, script_sha256=None,
                                    started_at=_epoch_to_iso(observed.started_epoch) or utcnow())
                     self._finish_timeout(dbm.get_job(self.conn, job.id), observed, summary)
                 continue
@@ -2149,6 +2196,8 @@ class Scheduler:
                         last_error=last_error,
                         attempt=job.attempt + 1,
                         progress=observed.progress or job.progress,
+                        synced_node=None,
+                        script_sha256=None,
                     )
                     dbm.add_event(
                         self.conn,
@@ -2180,6 +2229,8 @@ class Scheduler:
                         heartbeat_at=utcnow(),
                         attempt=job.attempt + 1,
                         progress=observed.progress,
+                        synced_node=None,
+                        script_sha256=None,
                     )
                     dbm.add_event(
                         self.conn,
@@ -2599,7 +2650,7 @@ class Scheduler:
         Keep charging it until reconciliation proves that attempt finished.
         """
         live = dbm.live_jobs(self.conn, node.name)
-        staged = self._staged_jobs(node)
+        staged = _runnable_promises(self._staged_jobs(node))
         staged_gpu_ids = {j.id: self._lane_gpu_ids(j) for j in staged}
         headroom = int(self.settings["headroom_mb"])
         exclusive = self._gpu_mode() == "exclusive"
@@ -2847,143 +2898,23 @@ class Scheduler:
                 summary=summary,
             )
 
-    # --- lane runners -----------------------------------------------------
-
-    def _lane_specs(
-        self,
-        lane: Lane,
-        limit: int,
-        *,
-        inventory: Optional[List[Node]] = None,
-        summary: Optional[Dict[str, Any]] = None,
-    ) -> List[dict]:
-        """The work to hand a lane's runner: its next few jobs, in order.
-
-        Only the head of the lane is staged, so everything behind it stays a
-        local record that can be reordered without touching the node. The
-        window exists at all so the runner can start the next job the instant
-        the current one exits, rather than waiting for a client to notice.
-        """
-        specs: List[dict] = []
-        headroom = int(self.settings["headroom_mb"])
-        for job in dbm.lane_jobs(self.conn, lane.name, states=["pending"]):
-            if len(specs) >= max(1, limit):
-                break
-            if inventory is not None and summary is not None:
-                blocked = self._gate(job, inventory, headroom, summary)
-                if blocked in ("impossible", "gone"):
-                    # Just failed and out of the queue; the lane carries on.
-                    continue
-                if blocked:
-                    # Head-of-line: a lane runs in order, so nothing behind a
-                    # job that cannot start yet may be staged past it.
-                    break
-            else:
-                # Outside a tick nothing new is reserved: only work the runner
-                # was already handed is sent again.
-                ready, hold_reason = self._dependencies_ready(job)
-                if hold_reason or not ready or not job.run_dir:
-                    break
-            attempt = job.attempt + 1
-            run_dir = self._lane_run_dir(lane, job, attempt)
-            if run_dir is None:
-                break
-            with dbm.transaction(self.conn):
-                current = dbm.get_job(self.conn, job.id)
-                if (current is None or current.state != "pending"
-                        or current.attempt != job.attempt or current.lane != lane.name
-                        or current.run_dir != job.run_dir):
-                    continue
-                if (current.command != job.command or current.vram_mb != job.vram_mb
-                        or current.depends_on != job.depends_on
-                        or current.depends_any != job.depends_any):
-                    # An edit won while run_dir was being resolved. Rebuild the
-                    # lane on the next tick; never skip its newly blocked head
-                    # or publish an obsolete command/reservation.
-                    break
-                if job.run_dir != run_dir and job.gpus > 0:
-                    node = dbm.get_node(self.conn, lane.node)
-                    if node is None or not self._lane_has_room(
-                        lane, node, {node.name: self._gpu_budgets(node, staging_lane=lane.name)},
-                        job, self._max_gpu_jobs(),
-                    ):
-                        break
-                # Recorded before the job can possibly start. A job that runs
-                # and exits between two ticks is never seen in the runner's
-                # `current`, so this is what lets the next probe find its exit
-                # code instead of staging the job again for ever. Reserving
-                # the directory also prevents local-only cancellation from
-                # succeeding after we have committed to publishing this spec.
-                if job.run_dir != run_dir:
-                    dbm.update_job(self.conn, job.id, run_dir=run_dir,
-                                   allocation_mode=self._gpu_mode())
-            gpu_ids = _lane_job_gpus(lane, job)
-            mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
-            manifest = self._manifest(job, node=lane.node, gpu_ids=gpu_ids,
-                                      attempt=attempt, allocation_mode=mode)
-            specs.append(
-                {
-                    "job_id": job.id,
-                    "lane": lane.name,
-                    "seq": job.lane_seq or job.id,
-                    "run_dir": run_dir,
-                    "gpu_ids": gpu_ids,
-                    "vram_mb": int(job.vram_mb or 0),
-                    "gpu_mode": mode,
-                    "headroom_mb": headroom,
-                    "max_runtime_s": job.max_runtime_s,
-                    "attempt": attempt,
-                    # The runner refuses a run directory holding someone else's job.
-                    "owner": manifest["owner"],
-                    "queue_id": self.queue_id,
-                    # Recorded in the node's ledger by the runner as it starts the job.
-                    "reservation": self._reservation(
-                        job, gpu_ids=gpu_ids, attempt=attempt, mode=mode,
-                        kind="lane", run_dir=run_dir,
-                    ),
-                    "script_b64": base64.b64encode(
-                        build_run_script(
-                            job_id=job.id,
-                            job_name=job.name,
-                            command=job.command,
-                            run_dir=run_dir,
-                            workdir=job.workdir,
-                            env=job.env,
-                            gpu_ids=gpu_ids,
-                            node_name=lane.node,
-                            manifest=manifest,
-                        ).encode("utf-8")
-                    ).decode("ascii"),
-                }
-            )
-        return specs
+    # --- node agents --------------------------------------------------------
 
     def _spool_root(self) -> str:
+        """Where this queue's node agents keep their spools, on every node."""
+        return self._node_root(
+            str(self.settings.get("node_spool_root") or node_agent.DEFAULT_SPOOL_ROOT)
+        )
+
+    def _lane_spool_root(self) -> str:
+        """Where lane runners kept their spools before node agents."""
         return self._node_root(
             str(self.settings.get("lane_spool_root") or runner_agent.DEFAULT_SPOOL_ROOT)
         )
 
-    def _lane_window(self, lane: Lane) -> int:
-        """How many of a lane's jobs its runner is handed in advance.
-
-        Never less than the lane may run at once, or a lane allowed two jobs
-        would sit with one because only one was ever handed over.
-        """
-        lookahead = max(1, int(self.settings.get("lane_lookahead") or 1))
-        return max(lookahead, lane.concurrency)
-
-    def _runner_sync_kwargs(self) -> Dict[str, Any]:
-        """The runner settings every lane sync sends."""
-        return {
-            "spool_root": self._spool_root(),
-            "interval": float(
-                self.settings.get("lane_poll_interval") or runner_agent.DEFAULT_INTERVAL
-            ),
-            "idle_exit": float(
-                self.settings.get("lane_idle_exit") or runner_agent.DEFAULT_IDLE_EXIT
-            ),
-            "timeout": float(self.settings["launch_timeout"]),
-        }
+    def _agent_lanes(self, node: Node) -> List[Lane]:
+        """The node's lanes whose jobs its agent starts."""
+        return [lane for lane in dbm.get_lanes(self.conn, node.name) if lane.runner]
 
     def _lane_run_dir(self, lane: Lane, job: Job, attempt: int) -> Optional[str]:
         node = dbm.get_node(self.conn, lane.node)
@@ -2994,160 +2925,392 @@ class Scheduler:
         except TransportError:
             return None
 
-    def _sync_lane_runners(
-        self, node: Node, summary: Dict[str, Any], *, payload: dict, probe: NodeProbe
-    ) -> None:
-        """Keep each of this node's runner lanes stocked, alive and observed."""
-        backend = self.backend(node)
+    def _node_specs(
+        self,
+        node: Node,
+        summary: Optional[Dict[str, Any]] = None,
+        *,
+        exclude: Sequence[int] = (),
+    ) -> Tuple[List[dict], Dict[str, str], Dict[str, str]]:
+        """What this node's agent is handed: every pending job whose place
+        on this node is already decided, in order, with what it waits for.
 
-        # A lane job is pinned to this node's cards, so the node itself is the
-        # whole inventory the gate needs to judge it against.
+        Within a tick (`summary` given), each job passes the same gate as any
+        placement - except room on its cards, which the agent judges itself
+        when the job's turn comes, so a card that is full right now does not
+        keep the job from the node. Outside a tick only work the node already
+        holds is sent again: a cancel takes work back, it never hands over
+        more, and nothing behind a job the node does not have yet goes with it.
+
+        Returns the specs, the scripts to send (only those the node may lack)
+        and every script by attempt, for a node that asks for one again.
+        """
+        specs: List[dict] = []
+        send: Dict[str, str] = {}
+        everything: Dict[str, str] = {}
         inventory = [node] if node.gpus else []
+        headroom = int(self.settings["headroom_mb"])
+        skip = {int(job_id) for job_id in exclude}
+        for lane in self._agent_lanes(node):
+            for job in sorted(dbm.lane_jobs(self.conn, lane.name, states=["pending"]),
+                              key=_lane_order):
+                if job.id in skip:
+                    continue
+                if summary is not None:
+                    blocked = self._gate(job, inventory, headroom, summary)
+                    if blocked in ("impossible", "gone"):
+                        continue  # just left the queue; the lane carries on
+                    job = dbm.get_job(self.conn, job.id)
+                    if job is None or job.state != "pending":
+                        continue
+                elif not (job.run_dir and job.synced_node == node.name):
+                    break
+                built = self._node_spec(node, lane, job, in_tick=summary is not None)
+                if built == "gone":
+                    continue
+                if built is None:
+                    # An edit won while the run directory was being resolved,
+                    # or the node cannot name one. Never hand over what is
+                    # behind it in the lane without it.
+                    break
+                spec, script, fresh = built
+                key = _spec_key(spec)
+                specs.append(spec)
+                everything[key] = script
+                if fresh:
+                    send[key] = script
+        return specs, send, everything
 
-        for lane in dbm.get_lanes(self.conn, node.name):
-            self._renew_tick_lease()
-            if not lane.runner:
-                continue
-            specs = (
-                []
-                if lane.paused
-                else self._lane_specs(
-                    lane, self._lane_window(lane), inventory=inventory, summary=summary
-                )
-            )
-            busy = bool(dbm.lane_jobs(self.conn, lane.name, states=["running"]))
-            # A lane with nothing to run needs no resident process. The runner
-            # also times itself out, so this only decides when one starts.
-            want_runner = bool(specs or busy)
-            # Still talk to a lane that has work but is staging none of it -
-            # a paused lane, or one whose head is held - or a spec left over
-            # from before would sit on the node waiting to be run.
-            if (
-                not want_runner
-                and not lane.runner_state
-                and not dbm.lane_jobs(self.conn, lane.name)
-            ):
-                continue
+    def _node_spec(self, node: Node, lane: Lane, job: Job, *, in_tick: bool):
+        """(spec, script, whether the node may lack the script), "gone" when
+        the job left the queue meanwhile, or None when it must wait."""
+        attempt = job.attempt + 1
+        run_dir = job.run_dir or (self._lane_run_dir(lane, job, attempt) if in_tick else None)
+        if run_dir is None:
+            return None
+        gpu_ids = _lane_job_gpus(lane, job)
+        mode = (job.allocation_mode or "shared") if job.run_dir else self._gpu_mode()
+        manifest = self._manifest(job, node=lane.node, gpu_ids=gpu_ids,
+                                  attempt=attempt, allocation_mode=mode)
+        script = build_run_script(
+            job_id=job.id, job_name=job.name, command=job.command, run_dir=run_dir,
+            workdir=job.workdir, env=job.env, gpu_ids=gpu_ids, node_name=lane.node,
+            manifest=manifest,
+        )
+        digest = node_agent.script_digest(script)
+        with dbm.transaction(self.conn):
+            current = dbm.get_job(self.conn, job.id)
+            if (current is None or current.state != "pending"
+                    or current.attempt != job.attempt or current.lane != lane.name):
+                return "gone"
+            if (current.run_dir != job.run_dir or current.command != job.command
+                    or current.vram_mb != job.vram_mb or current.workdir != job.workdir
+                    or current.env != job.env or current.depends_on != job.depends_on
+                    or current.depends_any != job.depends_any):
+                return None
+            # Recorded before the node can possibly start the attempt. A job
+            # that runs and exits between two passes is found by its run
+            # directory, and an edit knows the node may already hold it.
+            updates: Dict[str, Any] = {}
+            if current.run_dir != run_dir:
+                updates.update(run_dir=run_dir, allocation_mode=self._gpu_mode())
+            if current.synced_node != node.name:
+                updates["synced_node"] = node.name
+            if current.script_sha256 != digest:
+                updates["script_sha256"] = digest
+            fresh = current.synced_node != node.name or current.script_sha256 != digest
+            if updates:
+                dbm.update_job(self.conn, job.id, **updates)
+        spec = {
+            "job_id": job.id,
+            "attempt": attempt,
+            "name": job.name,
+            "run_dir": run_dir,
+            # The agent refuses a run directory holding someone else's job.
+            "owner": manifest["owner"],
+            "queue_id": self.queue_id,
+            "lane": lane.name,
+            "seq": job.lane_seq or job.id,
+            "priority": int(job.priority or 0),
+            "gpus": int(job.gpus),
+            "gpu_ids": gpu_ids,
+            "vram_mb": int(job.vram_mb or 0),
+            "gpu_mode": mode,
+            "max_runtime_s": job.max_runtime_s,
+            "depends_on": list(job.depends_on),
+            "depends_any": list(job.depends_any),
+            # A held job keeps its place and blocks its lane on the node too.
+            "held": job.held_reason,
+            # Recorded in the node's ledger by the agent as it starts the job.
+            "reservation": self._reservation(
+                job, gpu_ids=gpu_ids, attempt=attempt, mode=mode, kind="lane", run_dir=run_dir,
+            ),
+            "script_sha256": digest,
+        }
+        return spec, script, fresh
 
-            try:
-                state = backend.lane_sync(
-                    lane_name=lane.name,
-                    specs=specs,
-                    want_runner=want_runner,
-                    lane_config={"queue_id": self.queue_id,
-                                 "concurrency": lane.concurrency,
-                                 "gpu_mode": self._gpu_mode(),
-                                 "max_jobs_per_gpu": self._max_gpu_jobs(),
-                                 "headroom_mb": int(self.settings["headroom_mb"]),
-                                 "paused": bool(lane.paused or not node.enabled or node.ignored
-                                                or node.name not in self._configured_nodes)},
-                    **self._runner_sync_kwargs(),
-                )
-                if want_runner and not state:
-                    raise TransportError(f"lane {lane.name} did not acknowledge its resource grants")
-            except TransportError as error:
-                summary["errors"].append({"lane": lane.name, "error": str(error)})
-                # We cannot know whether an old grant was withdrawn or a new
-                # one was claimed. Do not let the free pool reuse this node
-                # until its runners can be reconciled successfully.
-                raise
-            self._renew_tick_lease()
-            dbm.update_lane(
-                self.conn,
-                lane.name,
-                runner_state=state,
-                runner_seen_at=utcnow() if state else None,
+    def _node_deps(self, node: Node, specs: Sequence[dict]) -> Dict[str, dict]:
+        """What the node may know about every job its specs wait for.
+
+        A job of this node - running there, or handed to its agent - is
+        resolved by the agent from its run directory, which is what lets a
+        dependency on it be met with the queue host away. Anything else is
+        reported as the queue last saw it.
+        """
+        local = {spec["job_id"]: spec for spec in specs}
+        wanted = sorted({int(dep) for spec in specs
+                         for dep in list(spec["depends_on"]) + list(spec["depends_any"])})
+        deps: Dict[str, dict] = {}
+        for dep_id in wanted:
+            dep = dbm.get_job(self.conn, dep_id)
+            if dep_id in local and dep is not None:
+                spec = local[dep_id]
+                deps[str(dep_id)] = {"local": True, "run_dir": spec["run_dir"],
+                                     "owner": spec["owner"],
+                                     "may_retry": _may_retry(dep, spec["attempt"])}
+            elif dep is None:
+                deps[str(dep_id)] = {"local": False, "terminal": True, "state": "missing"}
+            elif dep.is_terminal:
+                deps[str(dep_id)] = {"local": False, "terminal": True, "state": dep.state}
+            elif dep.state == "running" and dep.node == node.name and dep.run_dir:
+                deps[str(dep_id)] = {
+                    "local": True, "run_dir": dep.run_dir,
+                    "owner": records.manifest_owner(self.queue_id, dep.id, dep.attempt,
+                                                    dep.created_at),
+                    "may_retry": _may_retry(dep, dep.attempt),
+                }
+            else:
+                deps[str(dep_id)] = {"local": False, "terminal": False, "state": dep.state}
+        return deps
+
+    def _node_agent_config(self, node: Node) -> Dict[str, Any]:
+        mask = self._gpu_allowlists.get(node.name)
+        return {
+            "queue_id": self.queue_id,
+            "queue_host": records.host_label(),
+            "node": node.name,
+            "gpu_mode": self._gpu_mode(),
+            "headroom_mb": int(self.settings["headroom_mb"]),
+            "max_jobs_per_gpu": self._max_gpu_jobs(),
+            "max_cpu_jobs_per_node": int(self.settings.get("max_cpu_jobs_per_node") or 0),
+            "placement": str(self.settings.get("placement") or "spread"),
+            "gpu_allowlist": sorted(mask) if mask is not None else None,
+            # A drained, ignored or removed node starts nothing new.
+            "paused": bool(not node.enabled or node.ignored
+                           or node.name not in self._configured_nodes),
+            "lanes": {
+                lane.name: {"gpu_ids": lane.gpu_ids, "concurrency": lane.concurrency,
+                            "paused": bool(lane.paused)}
+                for lane in self._agent_lanes(node)
+            },
+            "interval": float(
+                self.settings.get("lane_poll_interval") or node_agent.DEFAULT_INTERVAL
+            ),
+            "idle_exit": float(
+                self.settings.get("lane_idle_exit") or node_agent.DEFAULT_IDLE_EXIT
+            ),
+        }
+
+    def _legacy_lanes(self, node: Node) -> List[dict]:
+        """Lane runner spools from before node agents, until this node's
+        have been taken over once."""
+        if (dbm.get_meta(self.conn, "lane_runners") == "none"
+                or dbm.get_meta(self.conn, f"node_agent_migrated:{node.name}") == "1"):
+            return []
+        return node_agent.legacy_lanes(
+            [lane.name for lane in dbm.get_lanes(self.conn, node.name)], self._lane_spool_root()
+        )
+
+    def _sync_node_agent(
+        self,
+        node: Node,
+        summary: Optional[Dict[str, Any]],
+        *,
+        payload: Optional[dict] = None,
+        probe: Optional[NodeProbe] = None,
+        exclude: Sequence[int] = (),
+    ) -> None:
+        """Keep this node's agent stocked, alive and observed, in one round trip.
+
+        Raises TransportError when the node could not be told: whether it got
+        the new spool or kept the old one is then unknown, and the tick treats
+        the node as down rather than reusing capacity it may have promised.
+        """
+        backend = self.backend(node)
+        in_tick = summary is not None and payload is not None
+        specs, send, everything = self._node_specs(
+            node, summary if in_tick else None, exclude=exclude
+        )
+        sent = {_spec_key(spec) for spec in specs}
+        held_back = [
+            job for job in dbm.list_jobs(self.conn, states=["pending"])
+            if job.synced_node == node.name and job.run_dir
+            and f"{job.id}-{job.attempt + 1}" not in sent
+        ]
+        busy = any(job.lane and job.run_dir for job in dbm.live_jobs(self.conn, node.name))
+        legacy = self._legacy_lanes(node)
+        agent_key = f"node_agent:{node.name}"
+        if not (specs or held_back or busy or legacy or dbm.get_meta(self.conn, agent_key)):
+            return  # this node's agent has never been, and need not be, told anything
+        deps = self._node_deps(node, specs)
+        config = self._node_agent_config(node)
+        check = {f"{job.id}-{job.attempt + 1}": job.run_dir for job in held_back}
+        timeout = float(self.settings["launch_timeout"])
+
+        def sync(scripts):
+            return backend.node_sync(
+                node_name=node.name, spool_root=self._spool_root(), queue_id=self.queue_id,
+                specs=specs, deps=deps, scripts=scripts, config=config,
+                want_agent=bool(specs) or busy, legacy=legacy, check=check, timeout=timeout,
             )
-            if state:
-                self._adopt_runner_state(lane, node, state, summary)
-                # Refresh after each lane so the next lane sees its allocations.
+
+        try:
+            report, state, agent_pid = sync(send)
+            if report.get("missing"):
+                # The node lost a script it was sent before: send it again now.
+                report, state, agent_pid = sync(
+                    {key: everything[key] for key in report["missing"] if key in everything}
+                )
+        except TransportError as error:
+            if summary is not None:
+                summary["errors"].append({"node": node.name, "error": f"node sync: {error}"})
+            raise
+        self._renew_if_ticking(in_tick)
+        if legacy:
+            dbm.set_meta(self.conn, f"node_agent_migrated:{node.name}", "1")
+            if report.get("migrated"):
+                dbm.add_event(self.conn, "node_agent", node=node.name,
+                              message="took over lane runner(s) "
+                                      + ", ".join(report["migrated"]))
+        if specs or busy:
+            dbm.set_meta(self.conn, agent_key, "1")
+        elif not report.get("taken"):
+            dbm.delete_meta(self.conn, agent_key)
+
+        # Whatever the node no longer holds, and did not start, is a local
+        # record again: editable, and placeable by the queue host.
+        taken = set(report.get("taken") or [])
+        with dbm.transaction(self.conn):
+            for job in held_back:
+                current = dbm.get_job(self.conn, job.id)
+                if (current is None or current.synced_node != node.name
+                        or f"{job.id}-{job.attempt + 1}" in taken):
+                    continue
+                updates: Dict[str, Any] = {"synced_node": None, "script_sha256": None}
+                if current.state == "pending" and current.run_dir == job.run_dir:
+                    updates["run_dir"] = None
+                dbm.update_job(self.conn, job.id, **updates)
+
+        self._record_agent_state(node, state if agent_pid else None)
+        if state:
+            self._adopt_agent_state(node, state, summary if summary is not None else {})
+            if in_tick:
+                # Refresh so dispatch sees what the agent just started.
                 dbm.replace_node_gpus(self.conn, node.name, self._build_gpu_states(
                     node, payload, probe, dbm.live_jobs(self.conn, node.name)
                 ))
 
-    def _adopt_runner_state(
-        self,
-        lane: Lane,
-        node: Node,
-        state: dict,
-        summary: Dict[str, Any],
-    ) -> None:
-        """Record what the runner started, and stop what it should not have.
+    def _renew_if_ticking(self, in_tick: bool) -> None:
+        if in_tick:
+            self._renew_tick_lease()
 
-        The runner decides *when* a staged job begins; the database is still
+    def _record_agent_state(self, node: Node, state: Optional[dict]) -> None:
+        """Show each lane what the node's agent says about it."""
+        for lane in dbm.get_lanes(self.conn, node.name):
+            if not state or not lane.runner:
+                if lane.runner_state is not None:
+                    dbm.update_lane(self.conn, lane.name, runner_state=None,
+                                    runner_seen_at=None)
+                continue
+            current = [entry for entry in state.get("current") or []
+                       if entry.get("lane") == lane.name]
+            lane_ids = {job.id for job in dbm.lane_jobs(self.conn, lane.name, states=["pending"])}
+            view = {
+                "lane": lane.name,
+                "agent": True,
+                "version": state.get("version"),
+                "pid": state.get("pid"),
+                "at": state.get("at"),
+                "stopping": state.get("stopping"),
+                "current": current,
+                "queued": [job_id for job_id in state.get("queued") or [] if job_id in lane_ids],
+                "held": {key: value for key, value in (state.get("held") or {}).items()
+                         if _int_or_none(key) in lane_ids},
+                "waiting": {key: value for key, value in (state.get("waiting") or {}).items()
+                            if _int_or_none(key) in lane_ids},
+                "finished": [entry for entry in state.get("finished") or []
+                             if entry.get("job_id") in lane_ids
+                             or any(entry.get("job_id") == job.id
+                                    for job in dbm.lane_jobs(self.conn, lane.name))][-20:],
+            }
+            dbm.update_lane(self.conn, lane.name, runner_state=view, runner_seen_at=utcnow())
+
+    def _adopt_agent_state(self, node: Node, state: dict, summary: Dict[str, Any]) -> None:
+        """Record what the agent started, and stop what it should not have.
+
+        The agent decides *when* a synced job begins; the database is still
         where a job's state lives, so every start it reports is written back
         here before anything else reasons about the queue.
         """
         for entry in state.get("current") or []:
-            job_id = entry.get("job_id")
-            if job_id is None:
-                continue
-            job = dbm.get_job(self.conn, int(job_id))
+            job_id = _int_or_none(entry.get("job_id"))
+            job = dbm.get_job(self.conn, job_id) if job_id is not None else None
             if job is None:
                 continue
-
             if job.is_terminal:
-                # Cancelled or timed out after it was staged, and the runner
-                # claimed it before the withdrawal landed. Stop it now rather
-                # than leaving work nobody is tracking on the card.
+                if (job.state != "cancelled" and job.started_at
+                        and job.run_dir == entry.get("run_dir")):
+                    # It ran and ended, and the agent has not noticed yet.
+                    continue
+                # Cancelled after it was synced, and the agent claimed it
+                # before the withdrawal landed. Stop it now rather than
+                # leave work nobody is tracking on the card.
                 self._stop_unwanted(node, job, entry, summary)
                 continue
-            if job.run_dir != entry.get("run_dir") or job.lane != lane.name:
+            if job.run_dir != entry.get("run_dir") or (job.lane or None) != (entry.get("lane") or None):
                 # A delayed report can belong to an attempt requeued or moved
-                # since its spec was staged. Never adopt it into the new row.
+                # since it was synced. Never adopt it into the new row.
                 self._stop_unwanted(node, job, entry, summary)
                 continue
             if job.state == "running":
                 continue
-
+            lane = dbm.get_lane(self.conn, job.lane) if job.lane else None
+            gpu_ids = [int(index) for index in entry.get("gpu_ids") or []] or _lane_job_gpus(lane, job)
             started = _epoch_to_iso(entry.get("started_at")) or utcnow()
-            gpu_ids = _lane_job_gpus(lane, job)
             with dbm.transaction(self.conn):
                 dbm.update_job(
-                    self.conn,
-                    job.id,
-                    state="running",
-                    node=lane.node,
-                    gpu_ids=gpu_ids,
-                    remote_pid=entry.get("pid"),
-                    remote_pgid=entry.get("pid"),
-                    run_dir=entry.get("run_dir"),
-                    started_at=started,
-                    heartbeat_at=utcnow(),
-                    attempt=job.attempt + 1,
-                    last_error=None,
+                    self.conn, job.id, state="running", node=node.name, gpu_ids=gpu_ids,
+                    remote_pid=entry.get("pid"), remote_pgid=entry.get("pid"),
+                    run_dir=entry.get("run_dir"), started_at=started, heartbeat_at=utcnow(),
+                    attempt=job.attempt + 1, last_error=None,
+                    synced_node=None, script_sha256=None,
                 )
                 dbm.add_event(
-                    self.conn,
-                    "job_started",
-                    job_id=job.id,
-                    node=lane.node,
-                    message=(
-                        f"pid {entry.get('pid')} on GPU "
-                        f"{join_ids(gpu_ids) or '-'} (lane {lane.name})"
-                    ),
-                    data={
-                        "pid": entry.get("pid"),
-                        "gpu_ids": gpu_ids,
-                        "lane": lane.name,
-                        "vram_mb": job.vram_mb,
-                        "runner": True,
-                    },
+                    self.conn, "job_started", job_id=job.id, node=node.name,
+                    message=(f"pid {entry.get('pid')} on GPU {join_ids(gpu_ids) or '-'}"
+                             + (f" (lane {job.lane})" if job.lane else " (node agent)")),
+                    data={"pid": entry.get("pid"), "gpu_ids": gpu_ids, "lane": job.lane,
+                          "vram_mb": job.vram_mb, "runner": True},
                 )
-            summary["dispatched"].append(
-                {
-                    "id": job.id,
-                    "node": lane.node,
-                    "gpu_ids": gpu_ids,
-                    "lane": lane.name,
-                    "runner": True,
-                }
+            summary.setdefault("dispatched", []).append(
+                {"id": job.id, "node": node.name, "gpu_ids": gpu_ids, "lane": job.lane,
+                 "runner": True}
             )
+
+        # A hold the agent found before this queue did - an upstream on its
+        # node that ended badly - is recorded the way any hold is.
+        for key, reason in (state.get("held") or {}).items():
+            job = dbm.get_job(self.conn, _int_or_none(key) or 0)
+            match = re.match(r"dependency (\d+) ended as ", str(reason or ""))
+            if (job is None or job.state != "pending" or job.held_reason or match is None
+                    or int(match.group(1)) not in job.depends_on):
+                continue
+            self._hold(job, str(reason), summary)
 
     def _stop_unwanted(
         self, node: Node, job: Job, entry: dict, summary: Dict[str, Any]
     ) -> None:
-        """Kill a job the runner started after its record was already closed."""
+        """Kill a job the agent started after its record was already closed."""
         run_dir = entry.get("run_dir") or job.run_dir
         pid = entry.get("pid")
         if not run_dir or not pid:
@@ -3174,76 +3337,81 @@ class Scheduler:
                 "job_reaped",
                 job_id=job.id,
                 node=node.name,
-                message=f"lane runner had already started this {job.state} job",
+                message=f"the node agent had already started this {job.state} job",
             )
             summary.setdefault("reaped", []).append(
                 {"job": job.id, "node": node.name, "pid": pid}
             )
 
     def withdraw_lane_job(self, job: Job) -> None:
-        """Take a staged job back from its lane's runner, best effort.
+        """Take a synced job back from its node's agent, best effort.
 
         Called when a queued lane job is cancelled. The next sync would drop
-        the spec anyway; doing it now closes the window in which the runner
+        the spec anyway; doing it now closes the window in which the agent
         starts a job that has just been called off.
         """
-        if not job.lane or not job.run_dir:
+        if not job.run_dir or not job.synced_node:
             return
-        lane = dbm.get_lane(self.conn, job.lane)
-        if lane is None or not lane.runner:
-            return
-        node = dbm.get_node(self.conn, lane.node)
+        node = dbm.get_node(self.conn, job.synced_node)
         if node is None:
             return
-        # A paused lane's runner was already handed nothing by the last tick.
-        specs = [] if lane.paused else [
-            spec
-            for spec in self._lane_specs(lane, self._lane_window(lane))
-            if spec["job_id"] != job.id
-        ]
         try:
-            self.backend(node).lane_sync(
-                lane_name=lane.name,
-                specs=specs,
-                want_runner=True,
-                **self._runner_sync_kwargs(),
-            )
+            self._sync_node_agent(node, None, exclude=[job.id])
         except TransportError:
             pass  # the next tick's sync withdraws it
 
-    def stop_lane_runner(self, lane: str, *, hard: bool = False) -> Dict[str, Any]:
-        """Ask a lane's runner to exit. The job it is running is left alone."""
+    def stop_lane_runner(
+        self, lane: str, *, hard: bool = False, restart: bool = False
+    ) -> Dict[str, Any]:
+        """Ask the agent on a lane's node to exit, or to restart at once.
+        Running jobs are left alone either way.
+
+        One agent drives every lane of a node, so a stop holds for all of
+        them until the next sync that hands the node work starts it again.
+        """
         target = self.resolve_lane(lane)
         node = dbm.get_node(self.conn, target.node)
         if node is None:
             raise ValueError(f"Node {target.node!r} is not configured")
-        self.backend(node).lane_stop(
-            lane_name=target.name,
+        self.backend(node).node_stop(
+            node_name=node.name,
             spool_root=self._spool_root(),
             hard=hard,
+            restart=restart,
             timeout=float(self.settings["probe_timeout"]),
         )
-        dbm.update_lane(self.conn, target.name, runner_state=None, runner_seen_at=None)
-        return {"lane": target.name, "stopped": True, "hard": hard}
+        for other in dbm.get_lanes(self.conn, node.name):
+            dbm.update_lane(self.conn, other.name, runner_state=None, runner_seen_at=None)
+        return {"lane": target.name, "node": node.name, "stopped": not restart,
+                "restarted": restart, "hard": hard}
 
     def set_lane_runner(self, lane: str, enabled: bool) -> Lane:
-        """Choose whether a resident process on the node drives this lane.
+        """Choose whether the node's agent starts this lane's jobs.
 
         Turning it off leaves the lane working - the order is kept either way -
-        but it then only advances when a client runs a scheduler pass.
+        but it then only advances when a client runs a scheduler pass. The
+        jobs its node already holds are taken back first; one the agent has
+        already started stays with it.
         """
         with self._operation_lease("lane-runner"):
             target = self.resolve_lane(lane)
-            if not enabled and any(j.run_dir for j in dbm.lane_jobs(
-                self.conn, target.name, states=["pending"]
-            )):
-                raise ValueError("lane has staged jobs; wait for them to finish before disabling its runner")
+            if enabled == target.runner:
+                return target
             dbm.update_lane(self.conn, target.name, runner=enabled)
-            if not enabled:
+            synced = [job for job in dbm.lane_jobs(self.conn, target.name, states=["pending"])
+                      if job.synced_node]
+            if not enabled and synced:
+                node = dbm.get_node(self.conn, synced[0].synced_node)
                 try:
-                    self.stop_lane_runner(target.name)
-                except (TransportError, ValueError):
-                    pass  # it times itself out with nothing staged
+                    if node is None:
+                        raise TransportError(f"node {synced[0].synced_node} is not configured")
+                    self._sync_node_agent(node, None)
+                except TransportError as error:
+                    dbm.update_lane(self.conn, target.name, runner=True)
+                    raise ValueError(
+                        f"lane {target.name} has jobs on its node that cannot be taken "
+                        f"back right now ({error}); try again when the node is reachable"
+                    ) from None
             return dbm.get_lane(self.conn, target.name)
 
     # --- lane dispatch ----------------------------------------------------
@@ -3939,6 +4107,42 @@ def _shared_charge(
     reserved = max(reserved, gpu.reserved_mb - own_mb)
     slots = max(slots, gpu.queue_jobs - own_jobs)
     return reserved, slots
+
+
+def _spec_key(spec: dict) -> str:
+    """How a node agent names one attempt: `<job id>-<attempt>`."""
+    return f"{int(spec['job_id'])}-{int(spec['attempt'])}"
+
+
+def _may_retry(job: Job, attempt: int) -> bool:
+    """Whether the queue would run `attempt` again if it vanished."""
+    return job.max_retries > 0 and attempt <= job.max_retries
+
+
+def _int_or_none(value) -> Optional[int]:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _runnable_promises(staged: List[Job]) -> List[Job]:
+    """Staged jobs that can run before someone decides something.
+
+    A held job runs only once a person releases it, and in a lane nothing
+    behind it runs either, so neither holds capacity in the meantime.
+    """
+    blocked: Set[str] = set()
+    out = []
+    for job in sorted(staged, key=lambda j: (j.lane or "", _lane_order(j))):
+        if job.lane and job.lane in blocked:
+            continue
+        if job.held_reason:
+            if job.lane:
+                blocked.add(job.lane)
+            continue
+        out.append(job)
+    return out
 
 
 def _charge_budgets(budgets: List[GpuBudget], gpu_ids, vram_mb: int) -> None:

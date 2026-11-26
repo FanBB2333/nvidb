@@ -70,17 +70,30 @@ not a hard memory limit: underestimating a later peak can still cause OOM.
 CPU-only jobs (`--gpus 0`) reserve nothing, so they are bounded by a
 count instead: `max_cpu_jobs_per_node`, four by default.
 
-Jobs staged for a lane runner reserve capacity before they start, so the
-ordinary queue cannot reuse that capacity. An exclusive lane may prefetch its
-next job while retaining ownership of its cards; the runner executes that
-sequence one job at a time. In shared mode a lane that may run `C` jobs at once
-holds at most `C` slots on its cards and the largest `C` reservations among its
-running jobs and the next ones in line, however many are queued: a serial lane
-of 50 GB jobs on a 72 GB card holds one slot and 50 GB, so the job behind the
-running one is staged and starts the moment it ends.
-Runners pause new GPU starts when memory probing fails. A staged job's memory
-request cannot be edited because it may already have started; cancel and
-resubmit it instead.
+Each node with lanes has one **node agent**, a resident process per queue
+that starts the lanes' jobs there. Every pending job of a lane whose runner is
+on is handed to its node's agent on the first scheduler pass after it is
+queued, in lane order and with what it waits for, so the lane keeps going to
+its end with the queue host asleep. The agent starts a lane's head once its
+dependencies are met and its cards have room, judged on the node from the
+driver and the [ledger](#several-queues-on-one-node); a card that is full
+right now does not keep a job from being handed over. A dependency on a job
+of the same node is resolved by the agent from that job's run directory; one
+on another node waits for a scheduler pass to report how it ended. A
+dependency that ended badly holds the job, and the lane behind it, on the node
+as it would on the queue host.
+
+Jobs handed to an agent reserve capacity before they start, so the ordinary
+queue cannot reuse that capacity. An exclusive lane may hold its next job while
+retaining ownership of its cards; the agent runs that sequence one job at a
+time. In shared mode a lane that may run `C` jobs at once holds at most `C`
+slots on its cards and the largest `C` reservations among its running jobs and
+the next ones in line, however many are queued: a serial lane of 50 GB jobs on
+a 72 GB card holds one slot and 50 GB. A held job, and everything behind it in
+its lane, holds nothing until someone releases it.
+The agent pauses new GPU starts when memory probing fails. A handed-over job's
+memory request cannot be edited because it may already have started; cancel
+and resubmit it instead.
 
 Job attribution defaults to the submitting computer's global Git `user.name`
 and `user.email` (`Name <email>`). Remote submissions carry this identity to
@@ -90,16 +103,17 @@ is unavailable nvidb falls back to the local user, hostname and process ID.
 A running job whose node is unreachable stays `running` after its runtime
 limit and raises a deduplicated `job_overdue` warning. The controller settles
 its state after reconnecting and reading the node's result; elapsed time alone
-does not prove the job stopped. A lane runner can enforce its staged jobs'
-timeouts locally while the controller is offline: it sends SIGTERM to the job's
+does not prove the job stopped. A node agent enforces the timeouts of the
+jobs it started locally while the controller is offline: it sends SIGTERM to the job's
 process group, then SIGKILL to remaining group members after a five-second grace
 period. Ordinary jobs need a reachable node and a controller tick for timeout
 enforcement.
 
-If a runner restarts with a timed-out process group still alive but cannot
-verify the job wrapper's identity, it stops, preserves the claim and blocks new
-lane jobs. Check the remaining work and the node's `runner.log` before restoring
-the runner; it does not kill processes based only on an old process-group ID.
+If an agent restarts with a timed-out process group still alive but cannot
+verify the job wrapper's identity, it leaves the group alone and keeps the
+job's cards reserved. Check the remaining work and the agent's `agent.log`
+before cancelling the job; the agent does not kill processes based only on an
+old process-group ID.
 
 An explicit cancellation while a node is unreachable can close the job record
 before its process stops. The original process identity is retained separately
@@ -264,8 +278,8 @@ starting a scheduler pass.
 
 Pending runner-lane jobs that have no `run_dir` can change their command,
 reservation or dependencies while a scheduler tick is probing other nodes.
-The edit and the runner handoff use a short database transaction: whichever
-wins first determines whether the updated job may be staged. A changed head
+The edit and the handoff to the node agent use a short database transaction:
+whichever wins first determines whether the updated job may be handed over. A changed head
 is checked again before anything behind it can start. Staged jobs, free-pool
 jobs and lanes without a runner still require the scheduler lease and may
 report `scheduler is busy`. An older running controller also keeps that
@@ -276,9 +290,12 @@ Large `--script` submissions and lane payloads travel through standard input
 instead of large shell or Python arguments, avoiding the operating system's
 per-argument size limit.
 
-Commands can only change before the job has been staged on its node. A pending
-job with a `run_dir` may already have started in the runner even though the
-database has not observed it yet, so that edit is refused. Running and finished
+Commands can only change before the job has been handed to its node, which
+for a lane with its runner on is the next scheduler pass. A pending job with a
+`run_dir` may already have started there even though the database has not
+observed it yet, so that edit is refused as `staged`. To change one, turn the
+lane's runner off (`nvidb lane runner LANE off`), which takes back every job
+the agent has not started, edit, and turn it on again. Running and finished
 jobs also refuse command edits.
 
 Read commands refresh the queue themselves before printing, so `nvidb job show`
@@ -371,9 +388,9 @@ nvidb queue daemon --once --json        # a single pass, for cron
 
 The daemon is **optional**: queue commands normally run a scheduler pass. Run
 it to dispatch ordinary waiting jobs, receive alerts and enforce ordinary-job
-timeouts while no interactive client is open. Staged lane jobs have a resident
-runner that advances them and enforces their timeouts even while the controller
-is offline. An unreachable ordinary job stays `running` with `job_overdue` until
+timeouts while no interactive client is open. Lane jobs have a node agent that
+advances them and enforces their timeouts even while the controller is
+offline. An unreachable ordinary job stays `running` with `job_overdue` until
 node evidence is available; the daemon cannot enforce a timeout across a broken
 connection.
 
@@ -578,8 +595,17 @@ shell round trip.
 
 The directory is `~/.nvidb/jobs/q-<queue id>/<id>/` by default (a later attempt
 adds `-attempt-<n>`). Job ids only mean something inside one queue, so each
-queue keeps its jobs, and its lanes' spools under `~/.nvidb/lanes/`, in a
-directory of its own. A queue that launched jobs before queues had their own
+queue keeps its jobs, and its node agent's spool under `~/.nvidb/spool/`, in a
+directory of its own.
+
+The spool, `~/.nvidb/spool/q-<queue id>/<node>/`, is the only thing installed:
+the agent's program (`agent.py`, under the node's `python3`), its supervisor,
+the specs and scripts of the jobs handed to it (`queue.json`, `scripts/`), the
+ones it has started (`claimed/`), its `state.json` and `agent.log`. A job the
+agent has claimed is never handed over or started again, by it or by anyone:
+its run directory carries a `launch.claimed` marker before the job's script is
+written. The agent exits once it has nothing it could start for
+`lane_idle_exit` seconds, and the next sync that hands it work starts it again. A queue that launched jobs before queues had their own
 directories keeps the flat `~/.nvidb/jobs/<id>/`, where its older processes
 still look.
 
@@ -739,7 +765,7 @@ also recorded on its node, in `~/.nvidb/ledger/`, whichever queue made it.
   by another queue, or by a job this queue's runner started on the node — the
   launch is refused as busy and planned again on the next pass. That is not a
   failure and raises no alert.
-- A lane runner decides on the node whether its next job may start, from the
+- A node agent decides on the node whether a job may start, from the
   ledger and the driver, and records the job in the ledger as it starts it.
   Every reservation on the card counts, this queue's own included: in
   exclusive mode a reserved card or one with compute processes is taken; in
@@ -747,7 +773,7 @@ also recorded on its node, in `~/.nvidb/ledger/`, whichever queue made it.
   promised and does not use yet (in full where the driver names no memory per
   process, as on WSL). Every call into `nvidia-smi` or `ps` there gives up
   after ten seconds, so a wedged driver delays a start rather than stalling the
-  runner.
+  agent.
 - An entry holds while its job runs or is still being launched. Nothing has to
   remove it: whoever reads the ledger next drops the entries whose jobs ended.
 
@@ -755,14 +781,26 @@ Where two queues still meet in one directory — two queues that both kept the
 flat layout, or a copy of a queue database scheduling beside the original — a
 directory whose manifest names another queue's job is never adopted, replaced
 or credited. The launch fails, a job found in such a directory fails with a
-message saying so, and a lane spool stays with the queue that first staged
-into it.
+message saying so, and an agent's spool stays with the queue that first
+synced into it.
 
 `max_jobs_per_gpu` counts a queue's own jobs only, and jobs launched by an nvidb
 without the ledger are seen through NVML alone, as before.
 
 ---
 ## Upgrade notes
+
+### Upgrading past 1.11.0: node agents
+
+No migration step. Each node's lane runners are replaced by one node agent on
+the first scheduler pass that reaches the node: every runner is asked to stop
+dispatching, the job it was running is handed to the agent, which keeps
+watching it, and the runner's spool under `~/.nvidb/lanes/` is fenced. Restart
+whatever still runs the old code against the queue — the keeper or daemon,
+and any `nvidb job wait` — after upgrading: an older process that tries to
+stage into a fenced spool fails loudly instead of starting a runner beside the
+agent. `lane_lookahead` is accepted and ignored, since every pending lane job
+is handed over.
 
 ### Upgrading past 1.10.1: queues that share nodes
 

@@ -1077,21 +1077,27 @@ def cmd_lane_skip(args) -> int:
 
 
 def _render_runner_status(lane: Lane) -> str:
-    """Whether a lane's runner is off, up (and what it holds), or missing."""
+    """Whether the agent on a lane's node drives it, is up (and what it
+    holds for the lane), or is missing."""
     if not lane.runner:
-        return f"lane {lane.name}: runner disabled"
+        return f"lane {lane.name}: runner disabled (it advances only on scheduler passes)"
     if not lane.runner_up():
-        return f"lane {lane.name}: no runner (it starts when work is queued)"
-    # Written by the runner agent on the node: read it as partial.
+        return f"lane {lane.name}: no node agent (one starts when work is queued)"
+    # Written by the agent on the node: read it as partial.
     state = lane.runner_state
     current = ", ".join(str(item.get("job_id")) for item in state.get("current") or [])
     staged = ", ".join(str(i) for i in state.get("queued") or [])
-    return "\n".join([
-        f"lane {lane.name}: runner up (pid {state.get('pid', '?')}, "
+    lines = [
+        f"lane {lane.name}: node agent up (pid {state.get('pid', '?')}, "
         f"seen {_age(lane.runner_seen_at)})",
         f"  running  {current or '-'}",
-        f"  staged   {staged or '-'}",
-    ])
+        f"  on node  {staged or '-'}",
+    ]
+    for label, key in (("held", "held"), ("waiting", "waiting")):
+        for job_id, reason in sorted((state.get(key) or {}).items(),
+                                     key=lambda item: int(item[0])):
+            lines.append(f"  {label:<8} {job_id}: {reason}")
+    return "\n".join(lines)
 
 
 def cmd_lane_runner(args) -> int:
@@ -1130,18 +1136,19 @@ def cmd_lane_runner(args) -> int:
                 return 0
 
             restart = action == "restart"
-            outcome = scheduler.stop_lane_runner(args.lane, hard=args.hard or restart)
+            outcome = scheduler.stop_lane_runner(args.lane, hard=args.hard, restart=restart)
             payload = {"ok": True, **outcome}
             if restart:
                 payload["tick"] = _maybe_tick(scheduler, args)
             if args.json:
                 _print_json(payload)
             elif restart:
-                print(f"lane {outcome['lane']}: runner restarted")
+                print(f"node {outcome['node']}: agent restarted")
             else:
                 print(
-                    f"lane {outcome['lane']}: runner asked to stop"
-                    + ("" if args.hard else " once its current job finishes")
+                    f"node {outcome['node']}: agent asked to stop"
+                    + ("" if args.hard else " once its running jobs finish")
+                    + "; it drives every lane of the node"
                 )
             return 0
         except (ValueError, RuntimeError) as error:
@@ -2165,11 +2172,12 @@ def _register_lane_parser(queue_sub) -> None:
         lane_sub,
         "runner",
         cmd_lane_runner,
-        help="The resident process on the node that starts this lane's jobs",
+        help="The node agent that starts this lane's jobs on its node",
         description=(
-            "With a runner, the lane starts its next job the moment the "
-            "previous one exits, with no client involved. Stopping or "
-            "restarting the runner never touches the job it started."
+            "With the runner on, the agent on the lane's node starts the "
+            "lane's next job the moment the previous one exits, with no "
+            "client involved. One agent serves every lane of a node; "
+            "stopping or restarting it never touches a job it started."
         ),
     )
     _add_refresh_flags(lane_runner)
@@ -2182,7 +2190,7 @@ def _register_lane_parser(queue_sub) -> None:
     lane_runner.add_argument(
         "--hard",
         action="store_true",
-        help="Stop the runner now instead of after its current job",
+        help="Stop the node agent now instead of after its running jobs",
     )
 
     lane_concurrency = _add_command(

@@ -214,6 +214,10 @@ class Job:
     overdue_at: Optional[str] = None
     # Policy promised to this attempt; config changes affect new allocations.
     allocation_mode: Optional[str] = None
+    # The node whose agent already holds this pending attempt in its spool,
+    # where it may start at any moment without the queue host.
+    synced_node: Optional[str] = None
+    script_sha256: Optional[str] = None
 
     @classmethod
     def from_row(cls, row) -> "Job":
@@ -260,6 +264,8 @@ class Job:
             held_reason=data.get("held_reason"),
             overdue_at=data.get("overdue_at"),
             allocation_mode=data.get("allocation_mode"),
+            synced_node=data.get("synced_node"),
+            script_sha256=data.get("script_sha256"),
         )
 
     @property
@@ -327,6 +333,7 @@ class Job:
             "held_reason": self.held_reason,
             "overdue_at": self.overdue_at,
             "allocation_mode": self.allocation_mode,
+            "synced_node": self.synced_node,
             "held": self.is_held,
         }
 

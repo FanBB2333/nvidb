@@ -247,14 +247,14 @@ def test_a_vram_edit_allows_an_unstaged_lane_job_to_fit(
 
     job = dbm.get_job(scheduler.conn, job_id)
     assert job.state == "pending"
-    assert job.run_dir is None  # no grant until the reservation fits
+    # Handed to the node all the same: it starts there once the card has room.
+    assert job.synced_node == "small-node"
 
-    scheduler.edit_job(job_id, vram="2G")
+    with pytest.raises(ValueError, match="staged"):
+        scheduler.edit_job(job_id, vram="2G")
+    cluster["small-node"].clear_gpu(0)
     scheduler.tick(force=True)
-
-    job = dbm.get_job(scheduler.conn, job_id)
-    assert job.vram_mb == 2048
-    assert job.state == "running"
+    assert dbm.get_job(scheduler.conn, job_id).state == "running"
 
 
 def test_an_edited_command_is_delivered_to_the_lane_runner(scheduler, cluster, monkeypatch):
@@ -270,7 +270,7 @@ def test_an_edited_command_is_delivered_to_the_lane_runner(scheduler, cluster, m
     scheduler.tick(force=True)
 
     spec = runner.lanes["small-node:0"]["queued"][0]
-    script = base64.b64decode(spec["script_b64"]).decode("utf-8")
+    script = runner.scripts[f"{job_id}-1"]
     assert spec["job_id"] == job_id
     assert replacement in script
     assert "python old_eval.py" not in script
@@ -421,8 +421,11 @@ def test_a_job_can_leave_its_lane_for_the_free_pool(scheduler):
     scheduler.tick(force=True)
     scheduler.submit("head", lane="big-node:0", vram="1G")
     queued = scheduler.submit("queued", lane="big-node:0", vram="1G")
-    scheduler.tick(force=True)  # the head starts, `queued` waits behind it
+    scheduler.tick(force=True)  # the head starts, `queued` waits behind it on the node
+    with pytest.raises(ValueError, match="staged"):
+        scheduler.lane_assign(queued, None)
 
+    scheduler.set_lane_runner("big-node:0", False)  # takes the lane's jobs back
     scheduler.lane_assign(queued, None)
     job = dbm.get_job(scheduler.conn, queued)
     assert job.lane is None

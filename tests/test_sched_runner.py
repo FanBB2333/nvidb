@@ -571,7 +571,7 @@ def test_a_reserved_lane_job_cannot_use_unstaged_cancellation(
 ):
     job_id = scheduler.submit("keep", lane="box:0", vram="1G")
     backend = cluster.backend_factory(dbm.get_node(scheduler.conn, "box"))
-    sync = backend.lane_sync
+    sync = backend.node_sync
 
     def cancel_after_reservation(**kwargs):
         assert dbm.get_job(cancel_client.conn, job_id).run_dir
@@ -579,7 +579,7 @@ def test_a_reserved_lane_job_cannot_use_unstaged_cancellation(
             cancel_client.cancel(job_id)
         return sync(**kwargs)
 
-    monkeypatch.setattr(backend, "lane_sync", cancel_after_reservation)
+    monkeypatch.setattr(backend, "node_sync", cancel_after_reservation)
     assert scheduler.tick(force=True)["errors"] == []
     assert dbm.get_job(scheduler.conn, job_id).state == "running"
     assert "job_cancelled" not in [e["kind"] for e in dbm.list_events(scheduler.conn, job_id=job_id)]
@@ -615,16 +615,26 @@ def test_cancelled_snapshot_cannot_be_failed_or_held(scheduler, cancel_client):
     ]
 
 
-def test_only_the_head_of_the_lane_is_handed_over(scheduler, cluster):
-    """Everything behind the window stays a local record, which is what makes
-    reordering it free."""
+def test_the_whole_lane_is_handed_over(scheduler, cluster):
+    """Every queued job goes to the node at once, so the lane keeps going to
+    its end with the queue host away."""
     scheduler.tick(force=True)
-    for index in range(4):
-        scheduler.submit(f"step{index}", lane="box:0", vram="1G")
+    ids = [scheduler.submit(f"step{index}", lane="box:0", vram="1G") for index in range(4)]
     scheduler.tick(force=True)
 
-    staged = [ids for _lane, ids, _want in _runner(cluster).syncs if ids]
-    assert all(len(ids) == 1 for ids in staged), staged
+    [(synced, want)] = [sync for sync in _runner(cluster).syncs if sync[0]]
+    assert synced == ids and want is True
+    # The head started at once and is a running job now; the rest wait on the node.
+    assert [dbm.get_job(scheduler.conn, job).synced_node or dbm.get_job(scheduler.conn, job).state
+            for job in ids] == ["running", "box", "box", "box"]
+    # No scheduler pass from here on: the agent starts each job as the one
+    # before it ends.
+    for job in ids:
+        assert cluster["box"].jobs[job]["alive"]
+        cluster["box"].finish_job(job)
+        _runner(cluster).poll("box:0")
+    scheduler.tick(force=True)
+    assert [dbm.get_job(scheduler.conn, job).state for job in ids] == ["completed"] * 4
 
 
 def test_a_job_the_runner_started_is_recorded_as_running(scheduler, cluster):
@@ -776,17 +786,21 @@ def test_a_staged_job_that_has_not_started_is_left_alone(scheduler, cluster):
     assert job.exit_code is None
 
 
-def test_a_paused_lane_is_stripped_of_its_staged_work(scheduler, cluster):
+def test_a_paused_lane_keeps_its_jobs_on_the_node_but_starts_none(scheduler, cluster):
+    """Paused stays paused when the queue host goes away."""
     scheduler.tick(force=True)
-    scheduler.submit("first", lane="box:0", vram="1G")
+    first = scheduler.submit("first", lane="box:0", vram="1G")
     queued = scheduler.submit("queued", lane="box:0", vram="1G")
-    scheduler.tick(force=True)
     scheduler.tick(force=True)
     assert [spec["job_id"] for spec in _runner(cluster).lanes["box:0"]["queued"]] == [queued]
 
     scheduler.set_lane_paused("box:0", True)
     scheduler.tick(force=True)
-    assert _runner(cluster).lanes["box:0"]["queued"] == []
+    assert _runner(cluster).config["lanes"]["box:0"]["paused"] is True
+    cluster["box"].finish_job(first)
+    _runner(cluster).poll("box:0")
+    assert [spec["job_id"] for spec in _runner(cluster).lanes["box:0"]["queued"]] == [queued]
+    assert queued not in cluster["box"].jobs
 
 
 def test_cancelling_a_staged_job_takes_it_back_before_it_starts(scheduler, cluster):
@@ -810,13 +824,13 @@ def test_cancelling_in_a_paused_lane_stages_nothing_new(scheduler, cluster):
     scheduler.tick(force=True)
     queued = scheduler.submit("queued", lane="box:0", vram="1G")
     scheduler.tick(force=True)
-    later = scheduler.submit("later", lane="box:0", vram="1G")
     scheduler.set_lane_paused("box:0", True)
-    scheduler.tick(force=True)
+    later = scheduler.submit("later", lane="box:0", vram="1G")
     scheduler.lane_move(later, to="head")
 
     scheduler.cancel(queued)
 
+    # Nothing behind a job the node does not hold yet goes back with it.
     assert dbm.get_job(scheduler.conn, later).run_dir is None
     assert _runner(cluster).lanes["box:0"]["queued"] == []
     scheduler.lane_assign(later, None)  # still a local record, so it can move
@@ -842,6 +856,16 @@ def test_a_lane_with_no_work_gets_no_resident_process(scheduler, cluster):
     scheduler.tick(force=True)
     scheduler.tick(force=True)
     assert _runner(cluster).syncs == []
+
+
+def test_a_queue_from_before_node_agents_checks_each_node_once(scheduler, cluster):
+    """Its nodes may still have lane runners of its own; the first sync of
+    each takes them over, even with nothing to hand it."""
+    dbm.set_meta(scheduler.conn, "lane_runners", "legacy")
+    scheduler.tick(force=True)
+    scheduler.tick(force=True)
+    assert _runner(cluster).syncs == [([], False)]
+    assert dbm.get_meta(scheduler.conn, "node_agent_migrated:box") == "1"
 
 
 def test_turning_the_runner_off_leaves_the_lane_working(scheduler, cluster):

@@ -370,60 +370,91 @@ class FakeExecutor:
         return self.node.logs.get(run_dir, "")
 
 
-class FakeLaneRunner:
-    """The resident lane runner, as a node sees it.
+class FakeNodeAgent:
+    """The node agent, as a node sees it.
 
     Models the behaviour the scheduler depends on rather than the shell that
-    delivers it: specs are staged and withdrawn, the head one is claimed and
-    started as soon as there is room, and the runner reports what it did. The
-    shell that carries this is covered separately by the command-builder tests.
+    delivers it: specs are synced and withdrawn under the spool lock, a
+    claimed one is never withdrawn or synced again, lane heads start in order
+    once their dependencies are met and their cards have room, and the agent
+    reports what it did. The shipped program is covered for real by
+    test_sched_node_agent.
     """
 
     def __init__(self, node: FakeNode):
         self.node = node
-        self.lanes: Dict[str, dict] = {}
-        # Every sync the controller performed, so tests can assert on what was
-        # staged rather than only on the outcome.
+        self.specs: List[dict] = []
+        self.deps: Dict[str, dict] = {}
+        self.config: dict = {}
+        self.current: List[dict] = []
+        self.finished: List[dict] = []
+        self.claimed: set = set()
+        self.held: Dict[str, str] = {}
+        self.waiting: Dict[str, str] = {}
+        self.up = False
+        self.ever = False
+        # Every script the controller sent, by attempt (`<job>-<attempt>`).
+        self.scripts: Dict[str, str] = {}
+        # Every sync the controller performed, as (job ids handed over,
+        # whether it wanted an agent running), so tests can assert on what
+        # was synced rather than only on the outcome.
         self.syncs: List[tuple] = []
 
-    def _lane(self, lane_name: str) -> dict:
-        return self.lanes.setdefault(
-            lane_name, {"queued": [], "current": [], "finished": [], "up": False}
-        )
+    @staticmethod
+    def _key(spec: dict) -> str:
+        return f"{spec['job_id']}-{spec['attempt']}"
 
-    def sync(self, lane_name: str, specs, want_runner: bool, lane_config=None):
-        lane = self._lane(lane_name)
-        if lane_config is not None:
-            lane["config"] = lane_config
-        self.syncs.append((lane_name, [spec["job_id"] for spec in specs], want_runner))
+    @property
+    def lanes(self) -> Dict[str, dict]:
+        """Per lane: the specs it holds unclaimed, in order, and what runs."""
+        names = set(self.config.get("lanes") or {}) | {s["lane"] for s in self.specs if s.get("lane")}
+        return {
+            name: {
+                "queued": sorted((s for s in self.specs if s.get("lane") == name),
+                                 key=lambda s: (s.get("seq") or 0, s["job_id"])),
+                "current": [entry for entry in self.current if entry.get("lane") == name],
+                "up": self.up,
+            }
+            for name in names
+        }
 
-        # A claimed spec is gone from the staging area, so withdrawing it is
-        # not possible - which is exactly how the real rename-based claim
-        # keeps the controller and the runner from both acting on one job.
-        claimed = {entry["job_id"] for entry in lane["current"]}
-        lane["queued"] = [spec for spec in specs if spec["job_id"] not in claimed]
+    def _taken(self, run_dir) -> bool:
+        return any(record["run_dir"] == run_dir for record in self.node.jobs.values())
 
-        if not want_runner:
-            lane["queued"] = []
-            if not lane["current"]:
-                lane["up"] = False
-                return None
-        else:
-            lane["up"] = True
+    def sync(self, specs, deps, scripts, config, want_agent, check):
+        self.config = config
+        self.deps = deps
+        self.scripts.update(scripts or {})
+        self.syncs.append(([spec["job_id"] for spec in specs], want_agent))
+        report = {"claimed": [], "kept": [], "missing": [], "migrated": [], "taken": []}
+        kept = []
+        for spec in specs:
+            if self._key(spec) in self.claimed or self._taken(spec["run_dir"]):
+                report["claimed"].append({"job_id": spec["job_id"], "attempt": spec["attempt"],
+                                          "run_dir": spec["run_dir"]})
+                continue
+            kept.append(spec)
+            report["kept"].append(self._key(spec))
+        for key, run_dir in (check or {}).items():
+            if key in self.claimed or self._taken(run_dir):
+                report["taken"].append(key)
+        self.specs = kept
+        if want_agent:
+            self.up = self.ever = True
+        self._advance(None)
+        return report, (self._state() if self.ever else None), (99000 if self.up else None)
 
+    def poll(self, lane_name: Optional[str] = None) -> dict:
+        """One turn of the agent's own loop, with no controller involved."""
         self._advance(lane_name)
-        return self._state(lane_name)
+        state = self._state()
+        if lane_name is not None:
+            state["current"] = [e for e in state["current"] if e.get("lane") == lane_name]
+        return state
 
-    def poll(self, lane_name: str):
-        """One turn of the runner's own loop, with no controller involved."""
-        self._advance(lane_name)
-        return self._state(lane_name)
-
-    def stop(self, lane_name: str, hard: bool = False) -> None:
-        lane = self._lane(lane_name)
-        lane["queued"] = []
-        if hard or not lane["current"]:
-            lane["up"] = False
+    def stop(self, hard: bool = False) -> None:
+        if hard or not self.current:
+            self.up = False
 
     def _free_mb(self, gpu_ids) -> int:
         free = []
@@ -432,50 +463,92 @@ class FakeLaneRunner:
             free.append(gpu.total_mb - gpu.used_mb())
         return min(free) if free else 0
 
-    def _advance(self, lane_name: str) -> None:
-        lane = self.lanes[lane_name]
+    def _upstream(self, dep) -> Optional[str]:
+        info = self.deps.get(str(dep))
+        if not isinstance(info, dict):
+            return None
+        if not info.get("local"):
+            return info.get("state") if info.get("terminal") else None
+        record = next((r for r in self.node.jobs.values() if r["run_dir"] == info["run_dir"]), None)
+        if record is None:
+            return "pending"
+        if record["alive"]:
+            return "running"
+        if record["exit_code"] is None:
+            return None if info.get("may_retry") else "lost"
+        return "completed" if record["exit_code"] == 0 else "failed"
+
+    def _readiness(self, spec):
+        if spec.get("held"):
+            return "held", spec["held"]
+        terminal = ("completed", "failed", "cancelled", "timeout", "lost", "missing")
+        waiting = None
+        for dep in spec.get("depends_on") or []:
+            state = self._upstream(dep)
+            if state == "completed":
+                continue
+            if state in terminal:
+                return "held", f"dependency {dep} ended as {state}"
+            waiting = waiting or f"waits for job {dep}"
+        for dep in spec.get("depends_any") or []:
+            if self._upstream(dep) not in terminal:
+                waiting = waiting or f"waits for job {dep}"
+        return ("waiting", waiting) if waiting else ("ready", None)
+
+    def _advance(self, lane_name=None) -> None:
         still = []
-        for entry in lane["current"]:
+        for entry in self.current:
             record = self.node.jobs.get(entry["job_id"])
-            if record is not None and record["alive"]:
+            if record is not None and record["alive"] and record["run_dir"] == entry["run_dir"]:
                 still.append(entry)
             else:
-                lane["finished"].append(
-                    {
-                        "job_id": entry["job_id"],
-                        "exit_code": (record or {}).get("exit_code"),
-                    }
-                )
-        lane["current"] = still
+                self.finished.append({"job_id": entry["job_id"], "attempt": entry.get("attempt"),
+                                      "exit_code": (record or {}).get("exit_code"),
+                                      "run_dir": entry["run_dir"]})
+        self.current = still
+        self.held, self.waiting = {}, {}
+        for spec in self.specs:
+            state, reason = self._readiness(spec)
+            if state == "held":
+                self.held[str(spec["job_id"])] = reason
+            elif state == "waiting":
+                self.waiting[str(spec["job_id"])] = reason
+        config = self.config
+        if not self.up or config.get("paused"):
+            return
+        exclusive = config.get("gpu_mode") == "exclusive"
+        for name, lane in sorted(self.lanes.items()):
+            settings = (config.get("lanes") or {}).get(name, {})
+            if settings.get("paused"):
+                continue
+            limit = 1 if exclusive else max(1, min(int(settings.get("concurrency") or 1),
+                                                   int(config.get("max_jobs_per_gpu") or 99)))
+            busy = len(lane["current"])
+            for spec in lane["queued"]:
+                if busy >= limit or self._readiness(spec)[0] != "ready":
+                    break
+                needed = int(spec.get("vram_mb") or 0)
+                if needed and self._free_mb(spec.get("gpu_ids") or []) < needed + int(
+                        config.get("headroom_mb", 0)):
+                    break  # the card filled up with work the queue did not start
+                self.specs.remove(spec)
+                self.claimed.add(self._key(spec))
+                if spec.get("run_dir") in self.node.foreign_dirs:
+                    continue  # the real agent leaves such a directory untouched
+                entry = self.node.start_lane_job(spec)
+                entry.update(attempt=spec["attempt"], lane=name, gpu_ids=list(spec.get("gpu_ids") or []))
+                self.current.append(entry)
+                busy += 1
 
-        while lane["queued"]:
-            if lane.get("config", {}).get("paused"):
-                break
-            spec = lane["queued"][0]
-            concurrency = max(1, int(lane.get("config", {}).get("concurrency") or spec.get("concurrency") or 1))
-            config = lane.get("config", {})
-            if config.get("gpu_mode") == "exclusive":
-                concurrency = 1
-            elif "max_jobs_per_gpu" in config:
-                concurrency = min(concurrency, config["max_jobs_per_gpu"])
-            if len(lane["current"]) >= concurrency:
-                break
-            needed = int(spec.get("vram_mb") or 0)
-            if needed and self._free_mb(spec.get("gpu_ids") or []) < needed + int(config.get("headroom_mb", 0)):
-                break  # the card filled up with work the queue did not start
-            lane["queued"].pop(0)
-            if spec.get("run_dir") in self.node.foreign_dirs:
-                continue  # the real runner drops such a claim untouched
-            lane["current"].append(self.node.start_lane_job(spec))
-
-    def _state(self, lane_name: str) -> dict:
-        lane = self.lanes[lane_name]
+    def _state(self) -> dict:
         return {
-            "lane": lane_name,
             "pid": 99000,
-            "current": list(lane["current"]),
-            "queued": [spec["job_id"] for spec in lane["queued"]],
-            "finished": list(lane["finished"]),
+            "version": "fake",
+            "current": [dict(entry) for entry in self.current],
+            "queued": [spec["job_id"] for spec in self.specs],
+            "held": dict(self.held),
+            "waiting": dict(self.waiting),
+            "finished": list(self.finished),
         }
 
 
@@ -485,33 +558,25 @@ class FakeBackend:
         self.node = node
         self.transport = FakeTransport(node)
         self.executor = FakeExecutor(node)
-        self.runner = FakeLaneRunner(node)
+        self.runner = FakeNodeAgent(node)
+        self.agent = self.runner
 
     def probe_gpus(self) -> dict:
         if not self.node.online:
             raise TransportError(f"{self.name}: unreachable")
         return self.node.nvml_payload()
 
-    def lane_sync(
-        self,
-        *,
-        lane_name,
-        specs,
-        spool_root=None,
-        interval=None,
-        idle_exit=None,
-        want_runner=True,
-        timeout=None,
-        lane_config=None,
-    ):
+    def node_sync(self, *, node_name, spool_root, queue_id, specs, deps, scripts, config,
+                  want_agent, legacy=(), check=None, timeout=None):
         if not self.node.online:
             raise TransportError(f"{self.name}: unreachable")
-        return self.runner.sync(lane_name, list(specs), want_runner, lane_config)
+        return self.runner.sync(list(specs), deps, scripts, config, want_agent, check)
 
-    def lane_stop(self, *, lane_name, spool_root=None, hard=False, timeout=None):
+    def node_stop(self, *, node_name, spool_root=None, hard=False, timeout=None, restart=False):
         if not self.node.online:
             raise TransportError(f"{self.name}: unreachable")
-        self.runner.stop(lane_name, hard=hard)
+        if not restart:  # a restarted agent is up again at once
+            self.runner.stop(hard=hard)
 
     def close(self) -> None:
         pass

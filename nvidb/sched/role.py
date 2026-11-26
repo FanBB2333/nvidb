@@ -23,7 +23,7 @@ from . import ledger as ledger_mod
 from . import records
 from . import remote as remote_mod
 from .model import format_mb
-from .runner_agent import DEFAULT_SPOOL_ROOT
+from .node_agent import DEFAULT_SPOOL_ROOT
 from .scheduler import load_settings, node_name_for_server
 
 
@@ -62,7 +62,7 @@ def _own_queue(cfg: dict, db_path: Optional[str]) -> Dict[str, Any]:
         queue["job_root"] = records.queue_root(
             str(settings["job_root"]), queue["id"], queue["layout"])
         queue["lane_root"] = records.queue_root(
-            str(settings.get("lane_spool_root") or DEFAULT_SPOOL_ROOT), queue["id"], queue["layout"])
+            str(settings.get("node_spool_root") or DEFAULT_SPOOL_ROOT), queue["id"], queue["layout"])
     keeper = keeper_mod.status()
     queue["keeper"] = {"installed": keeper["installed"], "running": keeper["running"]}
     return queue

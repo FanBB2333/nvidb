@@ -293,17 +293,19 @@ def test_a_pool_launch_hands_the_node_a_manifest(scheduler, cluster):
 def test_a_lane_spec_script_carries_the_manifest(scheduler, cluster, monkeypatch):
     staged = []
     backend = cluster.backends["box"]
-    original = backend.lane_sync
+    original = backend.node_sync
+    scripts = {}
 
     def record_specs(**kwargs):
         staged.extend(kwargs["specs"])
+        scripts.update(kwargs["scripts"])
         return original(**kwargs)
 
-    monkeypatch.setattr(backend, "lane_sync", record_specs)
+    monkeypatch.setattr(backend, "node_sync", record_specs)
     job_id = scheduler.submit("python lane.py", name="lane-job", lane="box:0", vram="1G")
     scheduler.tick(force=True)
     spec = next(spec for spec in staged if spec["job_id"] == job_id)
-    script = base64.b64decode(spec["script_b64"]).decode("utf-8")
+    script = scripts[f"{job_id}-{spec['attempt']}"]
     owner = records.manifest_owner(scheduler.queue_id, job_id, spec["attempt"],
                                    dbm.get_job(scheduler.conn, job_id).created_at)
     assert "job.json" in script and owner in script

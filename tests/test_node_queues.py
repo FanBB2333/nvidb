@@ -61,7 +61,8 @@ def test_a_new_queue_keeps_its_node_files_in_a_directory_of_its_own(tmp_path):
         own = f"q-{scheduler.queue_id}"
         backend = scheduler._default_backend_factory(Node(name="gpu"))
         assert backend.executor.job_root == f".nvidb/jobs/{own}"
-        assert scheduler._spool_root() == f".nvidb/lanes/{own}"
+        assert scheduler._spool_root() == f".nvidb/spool/{own}"
+        assert scheduler._lane_spool_root() == f".nvidb/lanes/{own}"
     finally:
         scheduler.close()
         conn.close()
@@ -86,7 +87,8 @@ def test_a_queue_that_already_launched_work_keeps_the_flat_layout(tmp_path, purg
     try:
         assert dbm.node_layout(conn) == "flat"
         scheduler = Scheduler(conn, cfg={"servers": []}, settings=None)
-        assert scheduler._spool_root() == ".nvidb/lanes"
+        assert scheduler._spool_root() == ".nvidb/spool"
+        assert scheduler._lane_spool_root() == ".nvidb/lanes"
         scheduler.close()
     finally:
         conn.close()
@@ -590,9 +592,9 @@ def test_a_lane_spec_carries_its_reservation(scheduler, cluster, monkeypatch):
     staged = []
     original = runner.sync
 
-    def capture(lane_name, specs, want_runner, lane_config=None):
+    def capture(specs, *args):
         staged.extend(specs)
-        return original(lane_name, specs, want_runner, lane_config)
+        return original(specs, *args)
 
     monkeypatch.setattr(runner, "sync", capture)
     scheduler.tick(force=True)

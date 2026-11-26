@@ -189,7 +189,8 @@ def test_scripts_travel_once_and_a_missing_one_is_asked_for(node):
     assert first.report["missing"] == []
     # The node already holds the script: the spec alone is enough.
     second = node.sync([item], config=paused, want_agent=False, send_scripts=False)
-    assert second.report == {"claimed": [], "kept": ["1-1"], "missing": [], "migrated": []}
+    assert second.report == {"claimed": [], "kept": ["1-1"], "missing": [], "migrated": [],
+                             "taken": []}
     # A changed command means a changed digest, and that script is not there yet.
     changed = node.spec(1, "echo changed")
     third = node.sync([changed], config=paused, want_agent=False, send_scripts=False)
