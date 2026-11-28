@@ -394,6 +394,9 @@ def test_a_node_runs_no_more_cpu_jobs_than_it_may(scheduler, cluster):
     jobs = [scheduler.submit(f"cpu{n}", node="A", gpus=0) for n in range(3)]
     scheduler.tick(force=True)
     assert [_state(scheduler, job) for job in jobs] == ["running", "running", "pending"]
+    [started] = [event for event in dbm.list_events(scheduler.conn, job_id=jobs[0])
+                 if event["kind"] == "job_started"]
+    assert started["message"].endswith("(node agent)")
     cluster["A"].finish_job(jobs[0])
     _agent(cluster).poll()
     assert cluster["A"].jobs[jobs[2]]["alive"]

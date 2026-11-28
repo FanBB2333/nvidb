@@ -2366,7 +2366,8 @@ class Scheduler:
                         "job_started",
                         job_id=job.id,
                         node=node.name,
-                        message=f"pid {observed.pid} (lane {job.lane})",
+                        message=f"pid {observed.pid}"
+                        + (f" (lane {job.lane})" if job.lane else " (node agent)"),
                         data={"pid": observed.pid, "lane": job.lane, "runner": True},
                     )
                 summary["dispatched"].append(
