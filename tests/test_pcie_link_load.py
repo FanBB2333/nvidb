@@ -11,6 +11,7 @@ import pytest
 from nvidb.metrics import HIDDEN_COLUMN_PREFIX, visible_columns
 from nvidb.utils import format_pcie_link, pcie_link_capacity_kib_per_second
 
+from ansi import split_styles
 from test_tui_views import _gpu_row, _pool, _without_ansi
 
 
@@ -166,7 +167,7 @@ def test_a_saturated_direction_is_red_and_a_quiet_one_is_not(monkeypatch):
         column_labels=pool.UNIFIED_TABLE_LABELS,
     )
 
-    row_line = [line for line in rendered.splitlines() if "7.0GB/s" in line][0]
+    row_line = [line for line in split_styles(rendered).splitlines() if "7.0GB/s" in line][0]
     cells = row_line.split("│")
 
     def _cell(marker):
@@ -205,7 +206,7 @@ def test_a_gpu_with_an_unknown_link_is_not_drawn_as_saturated(monkeypatch):
 
     rendered = pool._format_fixed_width_table(stats)
 
-    row_line = [line for line in rendered.splitlines() if "900 MB/s" in line][0]
+    row_line = [line for line in split_styles(rendered).splitlines() if "900 MB/s" in line][0]
     rx_cell = [cell for cell in row_line.split("│") if "900 MB/s" in cell][0]
     # An unknown load stays plain text instead of a full red bar.
     assert "\x1b[41m" not in rx_cell

@@ -18,6 +18,8 @@ from nvidb.mouse import MouseEvent
 from nvidb.tui_controls import HoverState
 from nvidb.tui_theme import display_width
 
+from ansi import split_styles
+
 
 ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -225,7 +227,9 @@ def test_node_band_uses_a_dim_rule_instead_of_a_background_block(monkeypatch):
     monkeypatch.delenv("ANSI_COLORS_DISABLED", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
 
-    band = pool._format_section_band("training-node (192.0.2.1)", "2 GPUs | free 1", 60)
+    band = split_styles(
+        pool._format_section_band("training-node (192.0.2.1)", "2 GPUs | free 1", 60)
+    )
 
     assert len(_without_ansi(band)) == 60
     assert _without_ansi(band).startswith("training-node (192.0.2.1) · 2 GPUs | free 1 ───")
@@ -601,9 +605,9 @@ def test_unified_process_panel_shows_htop_fields_and_full_command(monkeypatch):
     }
     monkeypatch.setattr(os, "get_terminal_size", lambda: os.terminal_size((120, 40)))
 
-    styled = "\n".join(
+    styled = split_styles("\n".join(
         pool._render_unified_gpu_lines(raw_stats, last_update_time=1)
-    )
+    ))
     rendered = _without_ansi(styled)
 
     for header in ("PID", "USER", "VRAM", "CPU%", "MEM%", "RSS", "TIME", "COMMAND"):
@@ -924,7 +928,7 @@ def test_detailed_view_colors_status_without_breaking_alignment(monkeypatch):
     monkeypatch.delenv("ANSI_COLORS_DISABLED", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
 
-    rendered = pool._format_unified_detailed_table(table)
+    rendered = split_styles(pool._format_unified_detailed_table(table))
     detailed_lines = rendered.splitlines()
     plain_rendered = _without_ansi(rendered)
 
@@ -952,9 +956,9 @@ def test_detailed_focus_uses_quiet_highlight_and_solid_dashed_borders(
     monkeypatch.setenv("FORCE_COLOR", "1")
 
     pool.unified_active_pane = "gpu"
-    gpu_styled = "\n".join(
+    gpu_styled = split_styles("\n".join(
         pool._render_unified_gpu_lines(raw_stats, last_update_time=1)
-    )
+    ))
     gpu_plain = _without_ansi(gpu_styled)
     gpu_highlights = [
         _without_ansi(line)
@@ -973,9 +977,9 @@ def test_detailed_focus_uses_quiet_highlight_and_solid_dashed_borders(
     assert "›    4242" not in gpu_plain
 
     pool.unified_active_pane = "process"
-    process_styled = "\n".join(
+    process_styled = split_styles("\n".join(
         pool._render_unified_gpu_lines(raw_stats, last_update_time=1)
-    )
+    ))
     process_plain = _without_ansi(process_styled)
     process_highlight_lines = [
         line
