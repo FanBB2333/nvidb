@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "nvidb"
 dynamic = ["version"]
-description = "A package that provides an aggregated view of the NVIDIA GPU information on several hosts."
+description = "Monitor every NVIDIA GPU you can SSH to from one terminal, and queue jobs onto them: a lightweight GPU job scheduler that keeps running after you disconnect."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.9"
