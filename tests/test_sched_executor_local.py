@@ -5,6 +5,7 @@ group, a pid file, an atomically written exit code, captured output, and a
 `result.json` handed back to whoever asked for the job.
 """
 import time
+from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
@@ -102,9 +103,8 @@ def test_a_command_that_leaves_errexit_on_still_reports_its_status(
 ):
     """`set -e` in the job command must not follow it into the exit trap.
 
-    The trap runs in that same shell, so an option the command switched on is
-    still in force there: one failed write used to abandon the rest of the
-    trap, and a job that had merely failed was reported as having vanished.
+    With that option in force there, one failed write abandoned the rest of
+    the trap, and a job that had merely failed was reported as having vanished.
     """
     _block_the_atomic_publish(tmp_path / "jobs" / "11")
     launched = executor.launch(
@@ -114,6 +114,80 @@ def test_a_command_that_leaves_errexit_on_still_reports_its_status(
         node_name="test-local",
     )
     assert _wait_for_exit(executor, 11, launched.run_dir).exit_code == 1
+
+
+@pytest.mark.parametrize("command, exit_code", [
+    ("trap 'echo cleanup' EXIT\nexit 0", 0),
+    ("trap 'echo cleanup' EXIT\nexit 3", 3),
+    ("trap - EXIT\nfalse", 1),
+    ("exec sh -c 'exit 0'", 0),
+    ("exec sh -c 'exit 5'", 5),
+    ("exec sh -c 'kill -KILL $$'", 137),
+], ids=["trap", "trap-failing", "trap-reset", "exec", "exec-failing", "exec-killed"])
+def test_a_command_cannot_take_the_wrappers_status_report_with_it(
+    executor, command, exit_code
+):
+    """Setting an EXIT trap or ending in `exec` is ordinary shell.
+
+    Run in the wrapper's own shell, the first replaced the trap that publishes
+    the exit code and the second replaced the shell that would have run it, so
+    jobs that had finished normally were recorded as lost.
+    """
+    launched = executor.launch(
+        job_id=13, job_name="own-trap", command=command, node_name="test-local"
+    )
+    assert _wait_for_exit(executor, 13, launched.run_dir).exit_code == exit_code
+    if "cleanup" in command:
+        assert "cleanup" in executor.read_log(launched.run_dir)
+
+
+def test_a_command_is_read_as_a_script_of_its_own(executor):
+    """It sees no arguments, and an option that changes how bash parses takes
+    effect for the lines after it, as in any script."""
+    launched = executor.launch(
+        job_id=14,
+        job_name="script",
+        command=(
+            "echo \"args=$#\"\n"
+            "shopt -s extglob\n"
+            "case train.log in !(*.csv)) echo matched ;; esac"
+        ),
+        env={"MODE": "offline"},
+        node_name="test-local",
+    )
+    assert _wait_for_exit(executor, 14, launched.run_dir).exit_code == 0
+    assert executor.read_log(launched.run_dir).split() == ["args=0", "matched"]
+
+
+@pytest.mark.parametrize("on_term, exit_code", [
+    ("", 143),
+    ("trap 'echo saved; exit 0' TERM\n", 0),
+], ids=["default", "own-handler"])
+def test_a_stopped_job_reports_how_its_command_ended(executor, on_term, exit_code):
+    """TERM reaches the wrapper and the command alike. The wrapper outlives the
+    command's clean-up and reports the command's status, not its own."""
+    launched = executor.launch(
+        job_id=15,
+        job_name="stopped",
+        command=(
+            on_term
+            + "(trap 'sleep 1; : > \"$NVIDB_JOB_DIR/flushed\"; exit 0' TERM\n"
+            ": > \"$NVIDB_JOB_DIR/ready\"\n"
+            "while :; do sleep 0.1; done)\n"
+            "echo never"
+        ),
+        node_name="test-local",
+    )
+    run_dir = Path(launched.run_dir)
+    deadline = time.time() + 10
+    while not (run_dir / "ready").exists():
+        assert time.time() < deadline, "the command never started"
+        time.sleep(0.05)
+    assert executor.terminate(run_dir=launched.run_dir, pid=launched.pid,
+                              pgid=launched.pgid, grace=8)
+    assert _wait_for_exit(executor, 15, launched.run_dir).exit_code == exit_code
+    assert (run_dir / "flushed").exists()
+    assert "never" not in executor.read_log(launched.run_dir)
 
 
 def test_a_status_is_published_even_when_it_cannot_be_written_atomically(

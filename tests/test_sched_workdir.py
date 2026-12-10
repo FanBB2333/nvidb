@@ -24,8 +24,10 @@ def test_workdir_expands_only_the_nodes_home_prefix(tmp_path, path_kind):
         job_id=1, job_name="workdir", command="pwd -P",
         run_dir=str(tmp_path / "job"), workdir=workdir,
     )
+    run_sh = tmp_path / "run.sh"
+    run_sh.write_text(script, encoding="utf-8")
     result = subprocess.run(
-        ["bash"], input=script, cwd=tmp_path,
+        ["bash", str(run_sh)], cwd=tmp_path,
         text=True, capture_output=True, check=False,
     )
     assert result.returncode == 0, result.stderr

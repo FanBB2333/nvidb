@@ -24,6 +24,9 @@ PROBE_MARKER = "NVIDB_PROBE_V1"
 PS_MARKER = "PSTABLE"
 DISK_MARKER = "DISKFREE"
 
+# The argument run.sh gives itself when it starts again to run the command.
+_COMMAND_PASS = "nvidb-job-command"
+
 # What a POSIX shell will accept on the left of `export NAME=value`.
 VALID_ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -118,10 +121,12 @@ def build_run_script(
 
     The user command is embedded verbatim as script text, so it needs no shell
     quoting and multi-line commands work as written. The script records its own
-    pid and process-group id before doing anything else, and publishes the exit
-    code from an EXIT trap: that way a command containing its own `exit`, or one
-    cut short by a signal, still leaves a status behind, and the file appears
-    atomically so a probe never reads a half-written value.
+    pid and process-group id before doing anything else, then runs itself a
+    second time for the command and publishes that shell's exit code from an
+    EXIT trap. The command therefore has a shell to itself: whatever it does
+    there - its own `exit`, `exec` or EXIT trap, or an end by a signal - still
+    leaves a status behind, and the file appears atomically so a probe never
+    reads a half-written value.
 
     `manifest` (see `records.build_manifest`) is written beside the script
     as the job starts, so the node keeps a description of the job that does
@@ -139,6 +144,14 @@ def build_run_script(
         "#!/bin/bash",
         f"# nvidb queue job {job_id}",
         f"NVIDB_JOB_DIR={quoted_dir}",
+    ]
+    if assigned_gpus:
+        # Digits and commas only: anything else is dropped rather than
+        # written into the manifest or the environment.
+        lines.append('nvidb_gpus=$(printf "%s" "${NVIDB_ASSIGNED_GPUS:-}" | tr -cd "0-9,")')
+    lines += [
+        # The wrapper's half, up to the matching `fi`.
+        f'if [ "${{1:-}}" != {_COMMAND_PASS} ]; then',
         'mkdir -p "$NVIDB_JOB_DIR"',
         'echo $$ > "$NVIDB_JOB_DIR/pid"',
         'ps -o pgid= -p $$ 2>/dev/null | tr -d " \\n" > "$NVIDB_JOB_DIR/pgid" || true',
@@ -147,10 +160,6 @@ def build_run_script(
         # finished between two passes looks as though it took no time at all.
         'date +%s > "$NVIDB_JOB_DIR/started" 2>/dev/null || true',
     ]
-    if assigned_gpus:
-        # Digits and commas only: anything else is dropped rather than
-        # written into the manifest or the environment.
-        lines.append('nvidb_gpus=$(printf "%s" "${NVIDB_ASSIGNED_GPUS:-}" | tr -cd "0-9,")')
     if manifest is not None:
         # Best effort and published atomically: a reader sees the whole
         # manifest or none, and a full disk must not stop the job itself.
@@ -170,13 +179,6 @@ def build_run_script(
     lines += [
         "nvidb_finish() {",
         "  nvidb_rc=$?",
-        # The job command runs in this same shell, so whatever it switched on
-        # is still in force here. Under its `set -e` a single failed write -
-        # a full disk being the usual reason - abandons the rest of this
-        # function, no status is published, and a job that merely failed is
-        # reported as having vanished. Publishing the status outranks any
-        # option the command left behind.
-        "  set +e +u",
         # The wall-clock finish time is recorded here rather than inferred from
         # whenever a client next looks, so elapsed times stay honest even if
         # nobody polls for an hour.
@@ -201,13 +203,26 @@ def build_run_script(
         "  return 0",
         "}",
         "trap 'nvidb_finish; nvidb_wake' EXIT",
-        # Handling the signals explicitly is what lets the EXIT trap run when a
-        # job is cancelled, instead of the status vanishing with the process.
-        "trap 'exit 143' TERM",
-        "trap 'exit 130' INT",
+        # A signal sent to the job reaches the command as well, and how the
+        # command ends is the job's status. So the wrapper only notes it, and
+        # bash does not run these before the command's shell has ended.
+        "trap 'nvidb_stop=143' TERM",
+        "trap 'nvidb_stop=130' INT",
         # A cancel can seal an attempt before a delayed child publishes its
         # pid. Such a child must never reach the user command.
         '[ ! -f "$NVIDB_JOB_DIR/cancelled" ] || exit 125',
+        '[ -z "${nvidb_stop:-}" ] || exit "$nvidb_stop"',
+        # A shell of its own, not a subshell: bash parses `( ... )` whole, so
+        # an option like extglob, set on one line of the command, would come
+        # too late for the next.
+        f'"$BASH" "$0" {_COMMAND_PASS}',
+        "exit $?",
+        "fi",
+        # The command's half. It sees no arguments, and it ends on a signal
+        # only once what it is running in the foreground has.
+        "set --",
+        "trap 'exit 143' TERM",
+        "trap 'exit 130' INT",
         f"export NVIDB_JOB_ID={shlex.quote(str(job_id))}",
         f"export NVIDB_JOB_NAME={shlex.quote(job_name or '')}",
         'export NVIDB_JOB_DIR="$NVIDB_JOB_DIR"',

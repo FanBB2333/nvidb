@@ -359,12 +359,19 @@ def test_a_lane_spec_script_carries_the_manifest(scheduler, cluster, monkeypatch
     assert "job.json" in script and owner in script
 
 
+def _run_script(tmp_path, script, **kwargs):
+    """Run a generated script from a file, the way a node does."""
+    path = tmp_path / "run.sh"
+    path.write_text(script, encoding="utf-8")
+    return subprocess.run(["bash", str(path)], check=True, timeout=30, **kwargs)
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX shell")
 def test_the_manifest_line_survives_bash_with_awkward_text(tmp_path):
     manifest = _manifest(name="a'b\"c $(x) `y` \\ %s", notes="line1\nline2")
     script = build_run_script(job_id=7, job_name="t", command="true",
                               run_dir=str(tmp_path / "7"), workdir=None, manifest=manifest)
-    subprocess.run(["bash", "-c", script], check=True, timeout=30)
+    _run_script(tmp_path, script)
     with open(tmp_path / "7" / "job.json") as handle:
         assert json.load(handle) == manifest
 
@@ -376,8 +383,8 @@ def test_cards_chosen_on_the_node_reach_the_job_and_its_manifest(tmp_path, assig
     script = build_run_script(job_id=8, job_name="t", command='echo "$CUDA_VISIBLE_DEVICES"',
                               run_dir=str(tmp_path / "8"), workdir=None, manifest=manifest,
                               assigned_gpus=True)
-    run = subprocess.run(["bash", "-c", script], check=True, timeout=30, capture_output=True,
-                         text=True, env=dict(os.environ, NVIDB_ASSIGNED_GPUS=assigned))
+    run = _run_script(tmp_path, script, capture_output=True, text=True,
+                      env=dict(os.environ, NVIDB_ASSIGNED_GPUS=assigned))
     with open(tmp_path / "8" / "job.json") as handle:
         assert json.load(handle) == dict(manifest, gpu_ids=expected)
     assert run.stdout.strip() == ",".join(str(index) for index in expected)

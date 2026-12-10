@@ -615,6 +615,10 @@ GPUs, reservation, submit time). A job its user cancelled also gets a
 interaction — checking liveness, reading output, killing a job — is a single
 shell round trip.
 
+The job's command runs in a bash process of its own, under the one that records
+its exit status. A command can set its own `EXIT` trap or end in `exec` without
+its job being reported as lost.
+
 The directory is `~/.nvidb/jobs/q-<queue id>/<id>/` by default (a later attempt
 adds `-attempt-<n>`). Job ids only mean something inside one queue, so each
 queue keeps its jobs, and its node agent's spool under `~/.nvidb/spool/`, in a
